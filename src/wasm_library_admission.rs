@@ -10,11 +10,12 @@ pub struct Prepared {
     pub images: Vec<verification::FrozenFile>,
     pub waivers: BTreeMap<String, Signature>,
     pub argv: Vec<String>,
+    pub observed: Vec<wros_deployer::receipt::Module>,
 }
 
 pub fn prepare(
     vm: &Process, main: &File, bundle: &File, root: &Path, policies: &Path,
-    verifier: Option<(&PathBuf, &PathBuf)>, executing: bool,
+    verifier: Option<(&PathBuf, &PathBuf)>, executing: bool, collect_receipts: bool,
     exceptions: &BTreeMap<String, (String, Signature)>, risk: RiskReport,
 ) -> Result<Prepared> {
     let mut prepared = Prepared::default();
@@ -55,6 +56,8 @@ pub fn prepare(
         }
         total += size;
         // Retain above stdio so redirection during exec cannot replace a pinned image.
+        if collect_receipts { prepared.observed.push(wros_deployer::receipt::Module { role: "library".into(), name: lib.namespace.clone(),
+            sha256: wros_deployer::receipt::hash_frozen(&image.0)? }); }
         prepared.images.push(if executing { verification::FrozenFile(supervisor::retained(image.0)?) } else { image });
         let path = if executing { libraries::image_path(index) } else { root.join(&lib.module).display().to_string() };
         if signed {

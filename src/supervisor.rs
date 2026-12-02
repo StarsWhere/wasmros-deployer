@@ -103,6 +103,7 @@ struct Running {
     output: DiagnosticBudget,
     started: bool,
     drivers: Vec<RunningDriver>,
+    guest_observation: Option<crate::guest_observation::Observer>,
 }
 struct Session<'a> {
     hierarchy: Hierarchy,
@@ -112,6 +113,8 @@ struct Session<'a> {
     journal: Option<&'a mut crate::state::Journal>,
     driver_groups: Vec<std::ops::Range<usize>>,
     roots: Vec<std::sync::Arc<crate::workload_fs::Root>>,
+    receipt: Option<&'a mut crate::receipt::Receipt>,
+    guest_template: Option<Vec<u8>>,
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -578,10 +581,22 @@ impl Session<'_> {
             bootstraps.push(bootstrap);
         }
         self.check_start()?;
+        let (guest_observer, guest_writer) = if index == 0 && !launch.process.crash_restart {
+            match self.guest_template.as_ref() {
+                Some(expected) => { let (observer, writer) = crate::guest_observation::Observer::pair(expected.clone())?; (Some(observer), Some(writer)) },
+                None => (None, None),
+            }
+        } else { (None, None) };
+        if let Some(writer) = &guest_writer {
+            arguments.extend(["--guest-execution-fd".into(), writer.as_raw_fd().to_string()]);
+            inherited.push(writer.as_raw_fd());
+        }
         let (child, pidfd) = spawn(runtime, self.roots[index].clone(), launch, enrollment, &arguments, &inherited)?;
+        drop(guest_writer);
         let child_id = child.id();
         self.slots[index].child = Some(child);
         self.slots[index].pidfd = Some(pidfd);
+        self.slots[index].guest_observation = guest_observer;
         for (driver, bootstrap) in launch.drivers.iter().zip(bootstraps) {
             self.check_start()?;
             bootstrap.deliver(self.slots[index].child.as_ref().unwrap(), launch.process.identity.unwrap())?;
@@ -630,6 +645,7 @@ impl Session<'_> {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() {
                     slot.child = None;
                     slot.pidfd = None;
+                    slot.guest_observation = None;
                 } else {
                     all_reaped = false;
                 }
@@ -724,6 +740,18 @@ pub fn run_reserved(
     mut journal: Option<&mut crate::state::Journal>,
     identities: &crate::ownership::Reservations,
 ) -> Result<()> {
+    run_reserved_observing(runtime, cgroup, deployment, launches, journal.take(), identities, None)
+}
+
+pub fn run_reserved_observing(
+    runtime: &Path,
+    cgroup: &Path,
+    deployment: &str,
+    launches: &[Launch],
+    mut journal: Option<&mut crate::state::Journal>,
+    identities: &crate::ownership::Reservations,
+    mut receipt: Option<&mut crate::receipt::Receipt>,
+) -> Result<()> {
     identities.check_ids(cgroup, deployment, self::identities(launches)?)?;
     if launches.iter().any(|l| !l.drivers.is_empty())
         && (journal.is_some() || launches.iter().any(|l| l.process.boot_start || l.process.crash_restart))
@@ -741,6 +769,7 @@ pub fn run_reserved(
         launches,
         &events,
         journal.as_deref_mut(),
+        receipt.as_deref_mut(),
     );
     let logged = events.finish();
     let result = result.and(logged);
@@ -751,15 +780,20 @@ pub fn run_reserved(
     }
     result
 }
-fn supervise(
+fn supervise<'a>(
     runtime: &Path,
     cgroup: &Path,
     deployment: &str,
-    launches: &[Launch],
-    events: &Events,
-    journal: Option<&mut crate::state::Journal>,
+    launches: &'a [Launch],
+    events: &'a Events,
+    journal: Option<&'a mut crate::state::Journal>,
+    receipt: Option<&'a mut crate::receipt::Receipt>,
 ) -> Result<()> {
     let runtime = retained(File::open(runtime).map_err(|e| e.to_string())?)?;
+    let guest_template = if launches.len() == 1 && !launches[0].process.crash_restart {
+        receipt.as_ref().and_then(|value| value.main_sha256(&launches[0].process.id))
+            .and_then(|hash| crate::guest_observation::template(&runtime, hash))
+    } else { None };
     let libraries = crate::workload_fs::Libraries::inspect(&runtime)?;
     let roots = launches.iter().map(|launch| {
         let identity = launch.process.identity.ok_or("missing VM identity")?;
@@ -794,6 +828,7 @@ fn supervise(
                 output: DiagnosticBudget::default(),
                 started: false,
                 drivers: Vec::with_capacity(l.drivers.len()),
+                guest_observation: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -805,6 +840,8 @@ fn supervise(
         journal,
         driver_groups,
         roots,
+        receipt,
+        guest_template,
     };
     match monitor(&mut session, launches, &runtime, events) {
         Ok(()) => Ok(()),
@@ -870,6 +907,7 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                     ));
                     slot.child = None;
                     slot.pidfd = None;
+                    slot.guest_observation = None;
                     session.hierarchy.children[i].drain(Duration::from_secs(2))?;
                     let deadline = Instant::now() + DRIVER_CLOSE_GRACE;
                     for ((driver, provider), group) in slot.drivers.iter_mut().zip(&launch.drivers).zip(session.driver_groups[i].clone()) {
@@ -907,6 +945,15 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                         } else {
                             slot.failed = true;
                         }
+                    }
+                } else if let Some(observation) = &mut slot.guest_observation {
+                    match observation.poll() {
+                        crate::guest_observation::Poll::Pending => {},
+                        crate::guest_observation::Poll::Closed => { slot.guest_observation = None; },
+                        crate::guest_observation::Poll::Verified => {
+                            slot.guest_observation = None;
+                            if let Some(receipt) = &mut session.receipt { receipt.emit("running")?; }
+                        },
                     }
                 }
             }

@@ -10,12 +10,14 @@ pub mod manifest;
 pub mod ownership;
 pub mod placement;
 pub mod recovery;
+pub mod receipt;
 pub mod runtime_features;
 #[cfg(feature = "recovery-preflight")]
 pub mod recovery_module;
 pub mod service;
 pub mod state;
 pub mod supervisor;
+pub mod guest_observation;
 pub mod verdict;
 pub mod verification;
 mod workload_fs;

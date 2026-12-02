@@ -75,6 +75,10 @@ sha256sum driver.signed.so
 
 ## 运行已审核的 VM
 
+对接 Hub 时，运维可先用计划启动时完全相同的部署文件、受保护路径及参数执行 `authorize`，并加上 `--receipt-policy-preview`。完成正常签名校验和权限审核后，部署器复核文件并输出 `PLAN_POLICY_SHA256=<摘要>`，不会保存批准或启动进程。将此摘要登记到目标；审核文件、路径、可执行文件、权限决定或例外变化后需重新预览。
+
+受信本地调用方可在 `run` 或 `authorize` 时传入 `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`，以及按顺序排列的 `--receipt-module main:名称=SHA256` 和 `--receipt-module library:名称=SHA256`。描述符必须是专用的可写管道或已连接的 Unix 流。此对接仅支持一个 VM、至多七个库且不包含原生驱动。部署器重新计算密封镜像摘要，核对模块顺序与本地生效策略，再发送有界 JSONL 观测；`wros-deployer receipt-schema` 输出权威 JSON Schema。`awaiting_approval` 后紧跟指定数量的 `permission_plan` 建议项，记录存在时也会给出旧决定；建议不代表批准。流在终止观测前关闭时必须对账。兼容的解释器 VM 在主模块实际调用 WASI 时可通过私有通道提供证明，摘要与密封主模块一致时才发送 `running`。旧 VM、其他执行后端、没有观测到调用的客体或启用崩溃重启的部署可能没有 `running` 观测；此状态不表示健康或业务就绪。持久 `resume` 可以只启动其中一部分，不产生此类回执。
+
 `run` 要求部署监管进程具有 root 身份，并使用外部服务管理器预先交付的 cgroup v2 子树。各 VM 和原生提供方使用互不相同的非 root 用户和组。操作员为 WROS 预留专用系统身份，部署器通过[宿主身份所有权登记](host-identities.md)拒绝共享登记目录的管理进程之间发生身份冲突。验签器和 VM 可执行文件必须位于提交包之外的受保护路径。
 
 ```xml
@@ -183,6 +187,17 @@ wros-deployer resume /protected/bundles/cell/deployment.xml \
 持久化写入只发生在部署生命周期上，不发生在每次 ROS／DDS、模型或驱动消息调用上。磁盘 I/O 可能缓慢或不可中断，因此它不承担物理急停。systemd 或等价独立平台监督者仍需负责管理服务启动、整棵进程树停机和有界重启；当前不自动安装服务，也未实现严格 MVP 恢复看门狗。管理进程需要独立的内存与 CPU 余量。
 
 ## 临时内核测试
+
+本地客体观测测试使用空的 root 所有夹具目录、独立的新建受保护签名目录、VM 源码、`wasm-as`、OpenSSL、验签器、VM 和部署器。测试生成短期签名机构与主模块，签名目录须位于提供给负载的夹具之外。以下命令在隔离的 Linux 环境中运行；指定的 root 所有 cgroup v2 父组须为空，启用 `cpu`、`memory`、`pids` 控制器，设置至少 512 MiB 的有限内存并设置 `memory.swap.max=0`：
+
+```sh
+python3 tests/guest_observation_fixture.py --fixture "$FIXTURE" --authority "$AUTHORITY" \
+  --vm-source "$VM_SOURCE" --deployer "$DEPLOYER" --vm "$VM" --cosign "$COSIGN" --wasm-as "$WASM_AS"
+python3 tests/guest_execution_observation.py --fixture "$FIXTURE" --cgroup-parent "$CGROUP_PARENT"
+python3 "$VM_SOURCE/test/0073.ros-tests/guest_execution/run.py" --runtime "$VM" --wasm-as "$WASM_AS"
+```
+
+部署器测试审核生成的权限、观测主模块实际调用 WASI、请求监管进程停机，并验证部署 cgroup 已移除。该定向集成测试独立于下面的临时内核测试。
 
 `tests/qemu_supervisor.py` 创建仅使用内存的全新 Linux 来宾，不挂载宿主磁盘、共享目录、实体设备或网络。测试必须经过现有 64 GiB、零 swap 的 cgroup；来宾内存上限为 4 GiB，使用两个模拟 CPU。参数指定官方内核及固件、构建后的部署器和 VM、发布版 wasm-cosign，以及新生成的 `tests/wsea_preflight.py` 签名夹具。输入摘要和结果写入指定的 `.tmp` 目录。原生故障程序只是测试替身，真实 VM 用例在结果中单独标明。该测试不代表五个 Linux ABI、原厂硬件、systemd 恢复或工业安全认证已经通过。
 

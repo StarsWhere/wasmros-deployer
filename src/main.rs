@@ -3,7 +3,7 @@ use manifest::{bundle::{Bundle, Kind}, deployment, local_file, recommendations, 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::os::unix::fs::OpenOptionsExt;
-use wros_deployer::{driver as native, guest_imports, manifest, service, state, supervisor, verdict::Signature, verification};
+use wros_deployer::{driver as native, guest_imports, manifest, receipt, service, state, supervisor, verdict::Signature, verification};
 
 mod review;
 mod wasm_library_admission;
@@ -92,10 +92,15 @@ fn binding(
     Ok(format!("{:x}", h.finalize()))
 }
 
-fn run() -> Result<()> {
+fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
     let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
     let mut args = std::env::args().skip(1);
     let action = args.next().ok_or(usage)?;
+    if action == "receipt-schema" {
+        if args.next().is_some() { return Err(usage.into()); }
+        print!("{}", include_str!("../protocol/deployment-observation-v1.schema.json"));
+        return Ok(());
+    }
     if action == "status" {
         if args.next().as_deref() != Some("--state-directory") {
             return Err(usage.into());
@@ -155,9 +160,30 @@ fn run() -> Result<()> {
     let mut risk_report = None;
     let mut exceptions = BTreeMap::new();
     let mut elf_exceptions = BTreeMap::new();
+    let mut receipt_fd = None;
+    let mut receipt_operation = None;
+    let mut receipt_bundle = None;
+    let mut receipt_policy = None;
+    let mut receipt_modules = Vec::new();
+    let mut receipt_policy_preview = false;
     while let Some(key) = args.next() {
         if manifest::native_preload_request(&key) {
             return Err(manifest::NATIVE_PRELOAD_REFUSED.into());
+        } else if action == "authorize" && key == "--receipt-policy-preview" {
+            if receipt_policy_preview { return Err("duplicate receipt policy preview".into()); }
+            receipt_policy_preview = true;
+        } else if matches!(action.as_str(), "authorize" | "run") && key == "--receipt-module" {
+            if receipt_modules.len() >= 8 { return Err("too many receipt modules".into()); }
+            receipt_modules.push(receipt::parse_module(&args.next().ok_or("missing receipt module")?)?);
+        } else if matches!(action.as_str(), "authorize" | "run") && matches!(key.as_str(), "--receipt-fd" | "--receipt-operation" | "--receipt-bundle-digest" | "--receipt-policy-digest") {
+            let value = args.next().ok_or("missing receipt option")?;
+            match key.as_str() {
+                "--receipt-fd" if receipt_fd.is_none() => receipt_fd = Some(value.parse::<i32>().map_err(|_| "invalid receipt descriptor")?),
+                "--receipt-operation" if receipt_operation.is_none() => receipt_operation = Some(value),
+                "--receipt-bundle-digest" if receipt_bundle.is_none() => receipt_bundle = Some(value),
+                "--receipt-policy-digest" if receipt_policy.is_none() => receipt_policy = Some(value),
+                _ => return Err("duplicate receipt option".into()),
+            }
         } else if action != "service" && (key == "--risk-report" || key.starts_with("--risk-report=")) {
             if risk_report.is_some() {
                 return Err("duplicate --risk-report option".into());
@@ -244,6 +270,14 @@ fn run() -> Result<()> {
             return Err(usage.into());
         }
     }
+    if receipt_policy_preview && (receipt_fd.is_some() || receipt_operation.is_some() || receipt_bundle.is_some() || receipt_policy.is_some() || !receipt_modules.is_empty()) {
+        return Err("policy preview cannot issue a deployment receipt".into());
+    }
+    if receipt_fd.is_some() || receipt_operation.is_some() || receipt_bundle.is_some() || receipt_policy.is_some() || !receipt_modules.is_empty() {
+        *receipt_out = Some(receipt::Receipt::new(receipt_fd.ok_or("missing receipt descriptor")?,
+            receipt_operation.as_deref().ok_or("missing receipt operation")?, receipt_bundle.as_deref().ok_or("missing receipt bundle digest")?,
+            receipt_policy.as_deref().ok_or("missing receipt policy digest")?, receipt_modules)?);
+    }
     if accept_through_risk != accept_threshold.is_some() {
         return Err("use --accept-recommendations-through-risk together with --risk-accept-threshold default|0..10".into());
     }
@@ -279,6 +313,9 @@ fn run() -> Result<()> {
     let mut documents = Bundle::new(&bundle);
     let graph = documents.expand(std::path::Path::new(manifest_name), Kind::Deployment)?;
     let plan = deployment(&graph.xml)?;
+    if receipt_out.is_some() && (plan.processes.len() != 1 || !plan.drivers.is_empty() || plan.processes[0].libraries.ordered.len() > 7) {
+        return Err("receipt handoff requires one VM, at most seven libraries and no native drivers".into());
+    }
     if action == "service" {
         print!(
             "{}",
@@ -450,6 +487,7 @@ fn run() -> Result<()> {
         runtime: options.get("--runtime").map(|p| p.as_path()), bundle: root, features: None,
     };
     let mut prepared = Vec::with_capacity(plan.processes.len());
+    let mut receipt_observed = Vec::new();
     for vm in &plan.processes {
         let module = root.join(&vm.module);
         let file = local_file(&bundle, &vm.module)?;
@@ -520,8 +558,10 @@ fn run() -> Result<()> {
         let imports = guest_imports::inspect(&main_image.0).map_err(|e| format!("VM {:?}: {e}", vm.id))?;
         let imports = if interactive || verifier.is_some() { guest_imports::require_complete(imports)? } else { imports };
         review::show_imports(&vm.id, &imports, &vm.libraries.requires, risk_report);
-        let libraries = wasm_library_admission::prepare(vm, &main_image.0, &bundle, root, policies, verifier, executing,
+        if receipt_out.is_some() { receipt_observed.push(receipt::Module { role: "main".into(), name: vm.id.clone(), sha256: receipt::hash_frozen(&main_image.0)? }); }
+        let libraries = wasm_library_admission::prepare(vm, &main_image.0, &bundle, root, policies, verifier, executing, receipt_out.is_some(),
             &exceptions, risk_report)?;
+        if receipt_out.is_some() { receipt_observed.extend(libraries.observed.iter().cloned()); }
         if executing { admitted = Some(verification::FrozenFile(supervisor::retained(main_image.0)?)); }
         let policy = if (executing || authorizing || !vm.libraries.ordered.is_empty()) && secondary_verification {
             let secondary = verification::policy(
@@ -546,6 +586,21 @@ fn run() -> Result<()> {
         if action != "resume" { assessment.show(&vm.id, "recommendations"); }
         if interactive && assessment.immutable_blocker { assessment.ensure_linkable(&vm.id)?; }
         prepared.push((vm, module, policy, rights, imports, admitted, secondary_verification, libraries));
+    }
+    if let Some(receipt) = receipt_out.as_mut() {
+        receipt.admitted(&plan.id, approved_binding.as_deref().ok_or("missing review binding")?, receipt_observed)?;
+        if interactive {
+            let mut proposed = Vec::new();
+            for (vm, _, _, rights, _, _, _, _) in &prepared {
+                let prior = if let Some(saved) = journal.as_ref().filter(|saved| saved.existing()) {
+                    Some(&saved.entry(&vm.id)?.rights)
+                } else { None };
+                proposed.extend(rights.iter().map(|(permission, allowed)|
+                    (vm.id.clone(), permission.clone(), *allowed, prior.and_then(|rows| rows.get(permission).copied()))));
+            }
+            receipt.permission_plan(proposed)?;
+        }
+        receipt.emit(if interactive { "awaiting_approval" } else { "verified" })?;
     }
     // No prompt may adopt an earlier VM before admission of its dependencies.
     let mut blocked_previews = Vec::new();
@@ -729,6 +784,17 @@ fn run() -> Result<()> {
         }
     }
     if !blocked_previews.is_empty() { return Err(blocked_previews.join("\n")); }
+    if receipt_policy_preview {
+        documents.revalidate()?;
+        let current = binding(&manifest_digest, &manifest, &plan, &options, root)
+            .map_err(|error| format!("could not revalidate the reviewed policy: {error}"))?;
+        if Some(current.as_str()) != approved_binding.as_deref() { return Err("reviewed deployment changed during policy preview".into()); }
+        println!("PLAN_POLICY_SHA256={}", receipt::policy_digest(&current, &approved));
+        return Ok(());
+    }
+    if let Some(receipt) = receipt_out.as_mut() {
+        receipt.effective_policy(receipt::policy_digest(approved_binding.as_deref().ok_or("missing review binding")?, &approved), &approved)?;
+    }
     if let Some((runtime, parent)) = execution {
         if interactive {
             review::confirm_deployment(&action, &plan.id, &manifest_digest)?;
@@ -760,6 +826,7 @@ fn run() -> Result<()> {
                 state::boot_id()?,
                 approved,
             )?;
+            if let Some(receipt) = receipt_out.as_mut() { receipt.emit("approved")?; }
             println!("INFO Reviewed authority saved. No process was started. The independent supervisor may now invoke resume; changed configuration requires fresh review.");
             return Ok(());
         }
@@ -813,23 +880,31 @@ fn run() -> Result<()> {
                 println!(
                     "INFO No instance has an automatic cold-start grant for this state and boot."
                 );
+                if let Some(receipt) = receipt_out.as_mut() { receipt.emit("not_started")?; }
                 return Ok(());
             }
         }
         println!("INFO Starting reviewed VM deployment with runtime {:?}, delegated cgroup {:?}. Boot registration is not performed by this command.",runtime,parent);
-        supervisor::run_reserved(
+        if let Some(receipt) = receipt_out.as_mut() { receipt.emit("deploying")?; }
+        supervisor::run_reserved_observing(
             &runtime,
             parent,
             &plan.id,
             &launches,
             journal.as_mut(),
             &identities,
+            receipt_out.as_mut(),
         )?;
+        if let Some(receipt) = receipt_out.as_mut() { receipt.emit("stopped")?; }
     }
     Ok(())
 }
 fn main() {
-    if let Err(e) = run() {
+    let mut receipt = None;
+    if let Err(e) = run(&mut receipt) {
+        if let Some(receipt) = receipt.as_mut() {
+            if receipt.fail_before_start().is_err() { eprintln!("wros-deployer: receipt delivery failed"); }
+        }
         eprintln!("wros-deployer: {e}");
         std::process::exit(1)
     }

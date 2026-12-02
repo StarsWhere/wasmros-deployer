@@ -83,6 +83,10 @@ The deployer hashes and seals the complete signed ELF before initial verificatio
 
 ## Run reviewed VM processes
 
+For a Hub handoff, an operator can first run `authorize` with the exact same deployment, protected paths and options used for the intended start, adding `--receipt-policy-preview`. After the normal signature checks and permission review, it revalidates the reviewed files and prints `PLAN_POLICY_SHA256=<digest>`; it does not save an approval or start a process. Register that digest with the target. Changes to the reviewed files, paths, executables, decisions or exceptions require a fresh preview.
+
+An integrated trusted caller may supply `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`, followed by ordered `--receipt-module main:NAME=SHA256` and `--receipt-module library:NAME=SHA256` arguments to `run` or `authorize`. The descriptor must be a dedicated writable pipe or connected Unix stream. This integration accepts one VM, up to seven libraries and no native drivers. The deployer hashes each sealed image, compares the exact module order and the reviewed effective policy against the handoff, and sends bounded JSONL observations. `wros-deployer receipt-schema` outputs their authoritative JSON Schema. `awaiting_approval` is followed by the stated number of `permission_plan` proposals, including a prior decision when recorded; these are not approvals. A closed stream without a terminal observation requires reconciliation. A compatible interpreter VM may emit a private proof when its actual main module makes a WASI call; `running` requires that proof to match the sealed main digest. Older VMs, other backends, guests without an observed call and crash-restarting deployments may have no `running` observation. It does not assert health or business readiness. Durable `resume` can select a subset and does not issue these receipts.
+
 The `run` command requires a root deployment supervisor and an independently provisioned cgroup v2 subtree. VM instances and providers run with distinct non-root identities. The operator reserves those OS identities for WROS. The deployer enforces [host-wide identity ownership](host-identities.md) across managers sharing the registry. Runtime and verifier executables must be protected files outside the submitted bundle.
 
 ```xml
@@ -195,6 +199,17 @@ The record is bounded to 1 MiB, 128 instances and 256 registered permissions per
 The journal is on the deployment lifecycle path, not on each ROS/DDS, model or driver message. Durable I/O can be slow or uninterruptible, so it is not a physical emergency-stop mechanism. Systemd or an equivalent independent platform supervisor must still own startup, whole-tree shutdown and bounded restart of the management service. This release neither installs that service nor implements the strict-MVP recovery watchdog. Keep management memory and CPU headroom separate from workload budgets.
 
 ## Disposable-kernel qualification
+
+The local guest-observation test uses an empty root-owned fixture directory, a separate new protected authority directory, the VM source checkout, `wasm-as`, OpenSSL, the verifier, VM and deployer. It creates a short-lived signing authority and signed main module; keep the authority outside the fixture exposed to the workload. Run the following inside an isolated Linux environment with a root-owned, empty cgroup v2 parent, enabled `cpu`, `memory` and `pids` controllers, a finite memory limit of at least 512 MiB and `memory.swap.max=0`:
+
+```sh
+python3 tests/guest_observation_fixture.py --fixture "$FIXTURE" --authority "$AUTHORITY" \
+  --vm-source "$VM_SOURCE" --deployer "$DEPLOYER" --vm "$VM" --cosign "$COSIGN" --wasm-as "$WASM_AS"
+python3 tests/guest_execution_observation.py --fixture "$FIXTURE" --cgroup-parent "$CGROUP_PARENT"
+python3 "$VM_SOURCE/test/0073.ros-tests/guest_execution/run.py" --runtime "$VM" --wasm-as "$WASM_AS"
+```
+
+The deployer test reviews the generated permissions, observes an actual main-module WASI call, requests a supervised stop and verifies that the deployment cgroup was removed. This targeted integration test is separate from the disposable-kernel qualification below.
 
 `tests/qemu_supervisor.py` creates a fresh RAM-only Linux guest. It attaches no host disks, no shared filesystem, no physical device and no network. The runner requires the existing 64 GiB, zero-swap gate, caps guest RAM at 4 GiB and uses two emulated CPUs. Supply the official kernel and firmware, built deployer and VM, released wasm-cosign and a fresh `tests/wsea_preflight.py` fixture. Inputs and outcomes are hashed under the requested `.tmp` output directory. The native hostile peer is a test substitute; actual VM checks are separately identified in the receipt. This does not qualify five Linux ABIs, vendor hardware, systemd recovery or industrial safety certification.
 
