@@ -6,6 +6,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shutil
 import struct
@@ -382,7 +383,7 @@ def main():
         check_argv(argv, "left", (HIDDEN, "allow", HIDDEN, HIDDEN), legacy_key)
         run = subprocess.run([runtime, *argv[:argv.index("--secure")], *argv[argv.index("--run"):]],
                              capture_output=True, text=True, timeout=30)
-        assert run.returncode != 0 and f"invalid parameter: --{version}-single-create" in run.stderr
+        assert run.returncode != 0 and f"invalid parameter: --{version}-single-create" in re.sub(r"\x1b\[[0-9;]*m", "", run.stderr)
         (out/f"missing-{version}-after-explicit-approval.log").write_text(run.stderr)
         aggregates["legacy-explicit-edit:unsupported-build-refused"] += 1
 

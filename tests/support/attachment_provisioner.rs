@@ -152,7 +152,8 @@ fn main() {
         "bad-origin"
     ]
     .contains(&mode.as_str()));
-    let unitree = args.len() == 7;
+    let aimdk = args.get(6).and_then(|r| wros_deployer::agibot::Route::find(r));
+    let unitree = args.len() == 7 && aimdk.is_none();
     let root = unsafe { libc::geteuid() == 0 };
     if unitree {
         assert!(root && std::env::var_os("WROS_TEST_CHILD_CGROUP_ROOT").is_some());
@@ -174,11 +175,19 @@ fn main() {
         std::process::id().to_string(),
         uid.to_string(),
         gid.to_string(),
-        mode.to_string(),
+        aimdk.map_or(mode.as_str(),|r|r.key).to_string(),
     ]);
+    let mut inherited=vec![receiver.as_raw_fd()];
+    if let Ok(raw)=std::env::var("WROS_TEST_AIMDK_PEER_FD") {
+        assert!(aimdk.is_some());
+        let fd: i32=raw.parse().unwrap();
+        assert!(fd>=3 && unsafe {libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}==0);
+        inherited.push(fd);
+        peer.args(["2097152",&raw]);
+    }
     prepare(
         &mut peer,
-        vec![receiver.as_raw_fd()],
+        inherited,
         provider_uid,
         "provider",
         None,
@@ -191,7 +200,9 @@ fn main() {
         gid: provider_gid,
     })
     .unwrap();
-    let contract = if unitree {
+    let contract = if let Some(route)=aimdk {
+        route.digest
+    } else if unitree {
         Sha256::digest(include_bytes!("unitree_low_state_contract.txt")).into()
     } else {
         std::array::from_fn(|i| (i + 1) as u8)
@@ -205,8 +216,8 @@ fn main() {
     )
     .unwrap();
     let limits = a::Limits {
-        request_bytes: 32,
-        response_bytes: 32,
+        request_bytes: if aimdk.is_some(){4096}else{32},
+        response_bytes: if aimdk.is_some(){4096}else{32},
         request_ns: 180_000_000_000,
         session_until_ns: a::monotonic_ns().unwrap() + 180_000_000_000,
     };
@@ -219,7 +230,7 @@ fn main() {
     command.args([
         "--wasm-set-main-module-name",
         "main",
-        if unitree { &args[5] } else { "--runtime-int" },
+        if args.len()==7 { &args[5] } else { "--runtime-int" },
         "--ros-scene-create",
         "robot",
         "--ros-scene-bind",
@@ -235,7 +246,9 @@ fn main() {
     ];
     let telemetry_names = ["driver.connect", "driver.submit", "driver.result", "driver.disconnect"];
     let names = if unitree { &telemetry_names[..] } else { &ordinary_names[..] };
-    let (alias, resource, schema) = if unitree {
+    let (alias, resource, schema) = if let Some(route)=aimdk {
+        if route.is_kuka() { ("kuka-endpoint","robot",route.operation) } else if route.is_kinova() { ("kinova-endpoint","robot",route.operation) } else if route.is_hello_robot() { ("hello-robot-endpoint","robot",route.operation) } else if route.is_franka() { ("franka-endpoint","robot",route.operation) } else if route.is_fourier() { ("fourier-endpoint","robot",route.operation) } else if route.is_flexiv() { ("flexiv-endpoint","robot",route.operation) } else if route.is_fanuc() { ("fanuc-endpoint","robot",route.operation) } else if route.is_elephant() { ("elephant-endpoint","robot",route.operation) } else if route.is_doosan() { ("doosan-endpoint","robot",route.operation) } else if route.is_dobot() { ("dobot-endpoint","robot",route.operation) } else if route.is_deep_robotics() { ("deep-robotics-endpoint","robot",route.operation) } else if route.is_clearpath() { ("clearpath-endpoint","robot",route.operation) } else if route.is_boston_dynamics() { ("boston-dynamics-endpoint","robot",route.operation) } else if route.is_booster() { ("booster-endpoint","robot",route.operation) } else if route.is_agilex() { ("agilex-endpoint","chassis",route.operation) } else { ("aimdk-endpoint","x2",route.operation) }
+    } else if unitree {
         ("go2-state", "go2-low-state", "buffer.read")
     } else {
         ("arm-query", "arm-parameters", "parameter.exists")
@@ -256,6 +269,15 @@ fn main() {
         "1",
         "1048576",
     ]);
+    if let Some(route)=aimdk {
+        let child=route.namespace();
+        command.args(["--ros-scene","robot","platform_extension",child,"enable",
+                      "--ros-scene","robot","platform_extension.bind",child,alias,
+                      "--ros-scene","robot","platform_extension.version",child,route.release(),
+                      "--runtime-compile-threads","1","--runtime-llvm-jit-cache-path","disable",
+                      "--wasip1-single-create","main","--wasip1-single-enable","main",
+                      "--wasip1-single-interface","main","fd_read","allow","--wasip1-single-grant","main","stdin.read"]);
+    }
     command.args(["--ros-scene-driver-channel", "robot", alias, "main"]);
     command.args([
         client.channel().as_raw_fd().to_string(),
@@ -310,6 +332,7 @@ fn main() {
         "vm",
         None,
     );
+    if aimdk.is_some(){command.stdin(Stdio::piped());}
     children.0.push(command.spawn().unwrap());
     let vm = a::Peer::pin(a::Credentials {
         pid: children.0[1].id(),
@@ -385,6 +408,7 @@ fn main() {
                 statuses[i] = child.try_wait().unwrap();
             }
         }
+        if aimdk.is_some() && statuses[0].is_some() {drop(children.0[1].stdin.take());}
         if statuses.iter().all(Option::is_some) {
             break;
         }

@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::FileExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct Features { ros1: bool, ros2: bool, wasi64: bool }
 impl Features {
@@ -64,18 +64,10 @@ impl Features {
             });
         }
         let mut child = cmd.spawn().map_err(|e| format!("could not query the selected VM build: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(Some(status)) => return Err(format!("selected VM build report failed: {status}")),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-                other => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("selected VM build report interrupted or timed out: {other:?}"));
-                }
-            }
+        let status = crate::verification::wait_child_bounded(&mut child, Duration::from_secs(10))
+            .map_err(|e| format!("selected VM build report {e}"))?;
+        if !status.success() {
+            return Err(format!("selected VM build report failed: {status}"));
         }
         let length = output.metadata().map_err(|e| e.to_string())?.len();
         if length >= MAX { return Err("selected VM build report exceeds its byte budget".into()); }

@@ -69,8 +69,21 @@ pub fn identifier() -> Result<Id> {
     }
     Ok(id)
 }
+fn retain_fresh_cloexec(fd: i32) -> Result<File> {
+    if fd < 0 {
+        return Err(os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if fd >= 3 {
+        // Fresh memfd/socketpair descriptors created with MFD_CLOEXEC / SOCK_CLOEXEC >= 3
+        // already sit above stdio and carry FD_CLOEXEC; skip redundant F_DUPFD_CLOEXEC.
+        Ok(file)
+    } else {
+        crate::supervisor::retained(file)
+    }
+}
 fn seal(name: &'static std::ffi::CStr, bytes: &[u8]) -> Result<File> {
-    let mut file = owned(unsafe {
+    let mut file = retain_fresh_cloexec(unsafe {
         libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
     })?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
@@ -97,12 +110,7 @@ pub fn carrier() -> Result<[File; 2]> {
         return Err(os_error());
     }
     // Adopt both raw descriptors before any fallible operation.
-    let raw = fds.map(|fd| unsafe { File::from_raw_fd(fd) });
-    let [a, b] = raw;
-    let pair = [
-        crate::supervisor::retained(a)?,
-        crate::supervisor::retained(b)?,
-    ];
+    let pair = [retain_fresh_cloexec(fds[0])?, retain_fresh_cloexec(fds[1])?];
     for file in &pair {
         let yes: i32 = 1;
         if unsafe {
@@ -382,12 +390,12 @@ impl Endpoint {
 /// Two fresh Ed25519 seeds and exact reciprocal public-key pins. This is key
 /// provisioning, not a replacement for TLS or for independent receiver policy.
 pub fn endpoints() -> Result<[Endpoint; 2]> {
-    let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
-    for seed in seeds.iter_mut() {
-        entropy(seed)?;
-    }
-    let left = SigningKey::from_bytes(&seeds[0]);
-    let right = SigningKey::from_bytes(&seeds[1]);
+    let mut seeds = Zeroizing::new([0u8; 64]);
+    entropy(&mut *seeds)?;
+    let left_seed: [u8; 32] = seeds[..32].try_into().unwrap();
+    let right_seed: [u8; 32] = seeds[32..].try_into().unwrap();
+    let left = SigningKey::from_bytes(&left_seed);
+    let right = SigningKey::from_bytes(&right_seed);
     if left.verifying_key() == right.verifying_key() {
         return Err("duplicate random attachment keys".into());
     }
