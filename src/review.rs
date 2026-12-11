@@ -94,7 +94,7 @@ fn operation_risk(name: &str) -> Risk {
     let (score, reason) = match name {
         "abi" => (0, "reports the ROSv2 ABI version"),
         "clock.read" => (0, "reads a clock through a separately authorized handle"),
-        "permission.report" | "type.describe" => (1, "exposes permission or type metadata"),
+        "permission.report" | "type.describe" | "communication.profile.describe" => (1, "exposes permission or type metadata"),
         "clock.create" | "timer.create" | "timer.reset" | "timer.cancel" | "timer.take"
         | "guard.create" | "guard.take" | "guard.trigger"
         | "wait.create" | "wait.add" | "wait.remove" | "wait.poll" | "wait.acknowledge" =>
@@ -177,6 +177,8 @@ fn permission_risk(name: &str) -> Risk {
             Risk::Scored(0, "hides the guest's read-only ABI version query"),
         Some(Permission::RosInterface(operation) | Permission::LocalOperation { operation, .. }) =>
             operation_risk(operation),
+        #[cfg(feature = "scenario-isolated")]
+        Some(Permission::Communication { operation, .. }) => operation_risk(operation),
         Some(Permission::Metadata { .. }) =>
             Risk::Scored(4, "reads metadata from a separately selected module or VM target"),
         Some(Permission::SelfReport("preloaddl")) =>

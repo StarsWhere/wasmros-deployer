@@ -121,6 +121,8 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
         if let Some(kind) = applicable {
             let granted = rights.iter().any(|(key, enabled)| *enabled && match Permission::from_key(key) {
                 Some(Permission::LocalOperation { operation, .. } | Permission::Metadata { operation, .. }) => operation == name,
+                #[cfg(feature = "scenario-isolated")]
+                Some(Permission::Communication { operation, .. }) => operation == name,
                 Some(Permission::DriverRead(_)) => name.starts_with("driver."),
                 _ => false,
             });
@@ -135,6 +137,8 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
             Permission::HideAbi => ("abi", true),
             Permission::SelfReport(_) => ("permission.report", false),
             Permission::LocalOperation { operation, .. } | Permission::Metadata { operation, .. } => (operation, false),
+            #[cfg(feature = "scenario-isolated")]
+            Permission::Communication { operation, .. } => (operation, false),
             Permission::DriverRead(_) => {
                 let matched = ["driver.submit", "driver.connect", "driver.result", "driver.disconnect"].into_iter().find(|op| imported.contains(*op));
                 (matched.unwrap_or("driver.submit"), false)

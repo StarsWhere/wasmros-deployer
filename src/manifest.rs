@@ -213,6 +213,7 @@ fn flag(node: Node, name: &str) -> Result<bool> {
     }
 }
 pub fn known_interface(key: &str) -> bool {
+    if key == "communication.profile.describe" { return cfg!(feature = "scenario-isolated"); }
     include_str!("../protocol/ros-interfaces.txt")
         .lines()
         .any(|name| name == key)
@@ -229,11 +230,28 @@ pub enum Permission<'a> {
     ClockInterface(&'a str),
     ClockGrant(&'a str),
     LocalOperation { kind: &'a str, alias: &'a str, operation: &'a str },
+    #[cfg(feature = "scenario-isolated")]
+    Communication { kind: &'a str, alias: &'a str, operation: &'a str },
     SelfReport(&'a str),
     DriverRead(&'a str),
     Metadata { kind: &'a str, alias: &'a str, target: &'a str, operation: &'a str },
 }
 impl<'a> Permission<'a> {
+    #[cfg(feature = "scenario-isolated")]
+    fn communication(kind: &'a str, alias: &'a str, operation: &'a str) -> Option<Self> {
+        if !id(alias) || 16 + kind.len() + alias.len() + operation.len() > 128 { return None; }
+        let common = matches!(operation, "communication.profile.describe" | "resource.observe" | "resource.close" | "capability.revoke");
+        let creation = matches!(operation, "communication.open.take" | "communication.open.cancel" | "request.describe" | "request.release");
+        let specific = match kind {
+            "context" => matches!(operation, "context.open" | "context.describe" | "context.shutdown"),
+            "node" => creation || matches!(operation, "node.open" | "node.describe"),
+            "type" => operation == "type.describe",
+            "topic" => creation || matches!(operation, "topic.open" | "topic.describe" | "topic.publish" |
+                "topic.reserve" | "topic.acknowledge" | "topic.release"),
+            _ => return None,
+        };
+        (common || specific).then_some(Self::Communication { kind, alias, operation })
+    }
     /// Host scheduling resources are private to the named VM. Validate all three
     /// fields before forming a durable review key or emitting a VM argument.
     fn local(kind: &'a str, alias: &'a str, operation: &'a str) -> Option<Self> {
@@ -305,6 +323,12 @@ impl<'a> Permission<'a> {
             let (alias, operation) = rest.split_once('/')?;
             return Self::local(kind, alias, operation);
         }
+        #[cfg(feature = "scenario-isolated")]
+        if let Some(rest) = key.strip_prefix("communication/") {
+            let (kind, rest) = rest.split_once('/')?;
+            let (alias, operation) = rest.split_once('/')?;
+            return Self::communication(kind, alias, operation);
+        }
         if let Some(grant) = key.strip_prefix("wasip1.clock.") {
             return match grant {
                 "realtime-clock" | "monotonic-clock" | "process-clock" | "thread-clock"
@@ -345,6 +369,8 @@ pub fn reviewed_grants(rights: &BTreeMap<String, bool>) -> Result<BTreeMap<&str,
         let (alias, kind, target, binding, operation) = match Permission::from_key(key).ok_or("unknown reviewed permission")? {
             Permission::LocalOperation { kind, alias, operation } => (alias, kind, alias, "local", operation),
             Permission::Metadata { kind, alias, target, operation } => (alias, kind, target, "metadata", operation),
+            #[cfg(feature = "scenario-isolated")]
+            Permission::Communication { kind, alias, operation } => (alias, kind, alias, "native-communication", operation),
             _ => continue,
         };
         let prior = aliases.entry(alias).or_insert_with(|| ReviewedGrant { kind, target, binding, operations: Vec::new() });
@@ -767,6 +793,13 @@ pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
                 Permission::local(kind, alias, op).ok_or("invalid local resource or operation")?;
                 (format!("local/{kind}/{alias}/{op}"), attr(n, "access")?)
             }
+            #[cfg(feature = "scenario-isolated")]
+            "communication-resource" => {
+                attributes(n, "communication-resource", &["type", "alias", "operation", "access"])?;
+                let (kind, alias, op) = (attr(n, "type")?, attr(n, "alias")?, attr(n, "operation")?);
+                Permission::communication(kind, alias, op).ok_or("invalid communication resource or operation")?;
+                (format!("communication/{kind}/{alias}/{op}"), attr(n, "access")?)
+            }
             _ => return Err("unexpected recommendation element".into()),
         };
         if grants.len() >= MAX_PERMISSIONS || n.children().any(|x| x.is_element()) {
@@ -784,6 +817,31 @@ pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
     }
     reviewed_grants(&grants)?;
     Ok(grants)
+}
+
+#[cfg(test)]
+mod scenario_communication_tests {
+    use super::*;
+    #[test]
+    fn communication_recommendations_are_feature_scoped_and_explicit() {
+        let xml = r#"<recommendations><communication-resource type="topic" alias="ready-ack" operation="topic.publish" access="allow"/><communication-resource type="topic" alias="ready-ack" operation="topic.open" access="deny"/></recommendations>"#;
+        #[cfg(feature = "scenario-isolated")]
+        {
+            let rights = recommendations(xml).unwrap();
+            assert_eq!(rights.get("communication/topic/ready-ack/topic.publish"), Some(&true));
+            assert_eq!(rights.get("communication/topic/ready-ack/topic.open"), Some(&false));
+            let grants = reviewed_grants(&rights).unwrap();
+            assert_eq!(grants["ready-ack"].binding, "native-communication");
+            assert_eq!(grants["ready-ack"].operations, ["topic.publish"]);
+            assert!(recommendations(&xml.replace("topic.publish", "driver.submit")).is_err());
+            assert!(known_interface("communication.profile.describe"));
+        }
+        #[cfg(not(feature = "scenario-isolated"))]
+        {
+            assert!(recommendations(xml).is_err());
+            assert!(!known_interface("communication.profile.describe"));
+        }
+    }
 }
 /// Resolve each component relative to a pinned directory descriptor. Symlinks
 /// never acquire access outside the submitted bundle, even during replacement.
