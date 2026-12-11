@@ -19,6 +19,8 @@ pub mod service;
 pub mod state;
 pub mod supervisor;
 pub mod guest_observation;
+#[cfg(feature = "scenario-isolated")]
+pub mod simulation_dds;
 pub mod verdict;
 pub mod verification;
 mod workload_fs;
