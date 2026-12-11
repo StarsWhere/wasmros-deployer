@@ -163,12 +163,22 @@ pub fn read_xml(p: &Path) -> Result<String> {
 
 /// Acquire a reference without opening file contents, then admit a regular file.
 pub(crate) fn open_regular(path: &Path, maximum: u64) -> Result<File> {
-    let pin = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    reopen_regular(pin, maximum)
+    reopen_regular(pin_path_at(None, path, false)?, maximum)
+}
+
+pub fn pin_directory(path: &Path) -> Result<File> {
+    pin_path_at(None, path, true)
+}
+
+/// Pin the final component without opening its contents. O_PATH must reach
+/// the kernel even for FIFOs and device nodes whose read-open has side effects.
+pub(crate) fn pin_path_at(parent: Option<&File>, path: &Path, directory: bool) -> Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let parent_fd = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
+    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 { return Err(io::Error::last_os_error().to_string()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Check an O_PATH handle before reopening the same inode. Special files can
@@ -1301,18 +1311,8 @@ pub fn local_file(root: &File, relative: &Path) -> Result<File> {
         let Component::Normal(part) = component else {
             return Err("invalid bundle path".into());
         };
-        let part = CString::new(part.as_bytes()).map_err(|e| e.to_string())?;
         let last = parts.peek().is_none();
-        let mut flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_PATH;
-        if !last {
-            flags |= libc::O_DIRECTORY;
-        }
-        // The directory remains open during the syscall and the result has one owner.
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), part.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        let next = unsafe { File::from_raw_fd(fd) };
+        let next = pin_path_at(Some(&directory), Path::new(part), !last)?;
         if last {
             return reopen_regular(next, u64::MAX);
         }

@@ -2,7 +2,6 @@
 use manifest::{bundle::{Bundle, Kind}, deployment, local_file, recommendations, sha256, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::os::unix::fs::OpenOptionsExt;
 use wros_deployer::{driver as native, driver_trust::DriverTrust, guest_imports, manifest, receipt, service, state, supervisor, verdict::Signature, verification};
 
 mod review;
@@ -390,11 +389,7 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
         None
     };
     let root = manifest.parent().ok_or("deployment directory missing")?;
-    let bundle = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)
-        .map_err(|e| e.to_string())?;
+    let bundle = manifest::pin_directory(root)?;
     let manifest_name = manifest.file_name().ok_or("deployment file name missing")?;
     let mut documents = Bundle::new(&bundle);
     let graph = documents.expand(std::path::Path::new(manifest_name), Kind::Deployment)?;

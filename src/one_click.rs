@@ -585,11 +585,7 @@ pub fn cli_deploy(mut args: impl Iterator<Item = String>) -> Result<()> {
             .transpose()?,
     };
 
-    let bundle = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)
-        .map_err(|e| e.to_string())?;
+    let bundle = crate::manifest::pin_directory(root)?;
     let manifest_name = manifest.file_name().ok_or("deployment file name missing")?;
     let mut documents = Bundle::new(&bundle);
     let graph = documents.expand(Path::new(manifest_name), Kind::Deployment)?;

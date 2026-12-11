@@ -5,11 +5,11 @@ use crate::manifest::Result;
 use crate::verification::protected_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,8 +29,7 @@ fn staged(path: &Path) -> Result<CString> {
 }
 
 fn pin(path: &Path) -> Result<File> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path).map_err(|e| format!("pin {path:?}: {e}"))?;
+    let file = crate::manifest::pin_path_at(None, path, false).map_err(|e| format!("pin {path:?}: {e}"))?;
     crate::supervisor::retained(file)
 }
 
