@@ -179,6 +179,9 @@ pub fn retained(file: File) -> Result<File> {
 /// Copy one sealed admission fd into the unshared root before its read-only
 /// remount. This function runs after fork and uses only fixed storage and syscalls.
 unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> std::io::Result<()> {
+    copy_frozen(module, name, uid, gid, 0o400, crate::manifest::libraries::MAX_IMAGE_BYTES)
+}
+pub(crate) unsafe fn copy_frozen(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32, mode: u32, limit: u64) -> std::io::Result<()> {
     let fail = std::io::Error::last_os_error;
     let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     let seals = libc::fcntl(module, libc::F_GET_SEALS);
@@ -211,7 +214,7 @@ unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> 
             break;
         }
         offset += n as i64;
-        if offset as u64 > crate::manifest::libraries::MAX_IMAGE_BYTES {
+        if offset as u64 > limit {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         let mut done = 0usize;
@@ -234,7 +237,7 @@ unsafe fn copy_image(module: i32, name: &std::ffi::CStr, uid: u32, gid: u32) -> 
     // image to the final guest identity and exact read-only mode rather
     // than depending on the caller's mask or world-readable access.
     // The private mount is made read-only before credentials are dropped.
-    if libc::fchown(target, uid, gid) != 0 || libc::fchmod(target, 0o400) != 0 {
+    if libc::fchown(target, uid, gid) != 0 || libc::fchmod(target, mode) != 0 {
         return Err(fail());
     }
     if libc::close(target) != 0 {

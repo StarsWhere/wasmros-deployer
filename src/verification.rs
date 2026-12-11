@@ -161,6 +161,11 @@ impl FrozenFile {
         Self::copy_with(&mut source, limit, expected, false)
     }
 
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn executable(source: File, limit: u64, expected: &str) -> Result<Self> {
+        Self::copy_with(source, limit, Some(expected), true)
+    }
+
     fn copy_with(mut source: impl Read, limit: u64, expected: Option<&str>, elf: bool) -> Result<Self> {
         let name = std::ffi::CString::new("wros-admitted").unwrap();
         let mut flags = libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC;
@@ -355,6 +360,9 @@ impl NativeAdmission {
     pub fn verdict(&self) -> Signature {
         self.verdict
     }
+
+    #[cfg(feature = "scenario-isolated")]
+    pub fn signer_sha256(&self) -> &str { &self.signer_digest }
 
     pub(crate) fn reverify(&self) -> Result<()> {
         if let Some(trust) = &self.trust { trust.verify()?; }

@@ -139,6 +139,62 @@ fn endpoint_program() -> [libc::sock_filter; DENIED.len() + 3] {
     code
 }
 
+/// The isolated DDS worker alone may create IPv4 UDP sockets. Namespace
+/// placement and capability removal independently prevent external routes.
+#[cfg(feature = "scenario-isolated")]
+fn dds_endpoint_program() -> [libc::sock_filter; DENIED.len() + 14] {
+    const DENY: u32 = ERRNO | libc::EPERM as u32;
+    const AND: u16 = 0x54;
+    let mut code = [stmt(RETURN, ALLOW); DENIED.len() + 14];
+    code[0] = stmt(LOAD, 0);
+    code[1] = jump(EQUAL, libc::SYS_socket as u32, (DENIED.len() + 2) as u8, 0);
+    for (index, &call) in DENIED.iter().enumerate() {
+        code[index + 2] = if matches!(call, libc::SYS_socket | libc::SYS_connect | libc::SYS_bind) {
+            jump(EQUAL, u32::MAX, 0, 0)
+        } else { jump(EQUAL, call as u32, (DENIED.len() - index) as u8, 0) };
+    }
+    let end = DENIED.len();
+    code[end + 2] = stmt(RETURN, ALLOW);
+    code[end + 3] = stmt(RETURN, DENY);
+    code[end + 4] = stmt(LOAD, 16);
+    code[end + 5] = jump(EQUAL, libc::AF_INET as u32, 0, 6);
+    code[end + 6] = stmt(LOAD, 24);
+    code[end + 7] = stmt(AND, !((libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32));
+    code[end + 8] = jump(EQUAL, libc::SOCK_DGRAM as u32, 0, 3);
+    code[end + 9] = stmt(LOAD, 32);
+    code[end + 10] = jump(EQUAL, 0, 2, 0);
+    code[end + 11] = jump(EQUAL, libc::IPPROTO_UDP as u32, 1, 0);
+    code[end + 12] = stmt(RETURN, DENY);
+    code[end + 13] = stmt(RETURN, ALLOW);
+    code
+}
+
+/// The scenario runtime owns a private audit FD. It may create threads but
+/// must not fork a process that could retain the FD after its own exit.
+#[cfg(feature = "scenario-isolated")]
+#[cfg(not(target_arch = "aarch64"))]
+const SCENARIO_THREAD_LEN: usize = 11;
+#[cfg(all(feature = "scenario-isolated", target_arch = "aarch64"))]
+const SCENARIO_THREAD_LEN: usize = 7;
+#[cfg(feature = "scenario-isolated")]
+fn scenario_thread_program() -> [libc::sock_filter; SCENARIO_THREAD_LEN] {
+    let mut code = [stmt(RETURN, ALLOW); SCENARIO_THREAD_LEN];
+    code[0] = stmt(LOAD, 0);
+    let mut index = 1;
+    #[cfg(not(target_arch = "aarch64"))]
+    for call in [libc::SYS_fork, libc::SYS_vfork] {
+        code[index] = jump(EQUAL, call as u32, 0, 1);
+        code[index + 1] = stmt(RETURN, ERRNO | libc::EPERM as u32);
+        index += 2;
+    }
+    code[index] = jump(EQUAL, libc::SYS_clone as u32, 1, 0);
+    code[index + 1] = stmt(RETURN, ALLOW); code[index + 2] = stmt(LOAD, 16);
+    code[index + 3] = jump(BITS, libc::CLONE_THREAD as u32, 1, 0);
+    code[index + 4] = stmt(RETURN, ERRNO | libc::EPERM as u32);
+    code
+}
+
+
 // i386 multiplexes socket calls and legacy ARM uses the same entry number.
 // Only operations on an already connected endpoint are needed by a workload.
 #[cfg(any(target_arch = "x86", target_arch = "arm", test))]
@@ -160,6 +216,10 @@ fn socketcall_program() -> [libc::sock_filter; 19] {
 pub(crate) enum Role {
     Vm,
     NativeDriver,
+    #[cfg(feature = "scenario-isolated")]
+    ScenarioDds,
+    #[cfg(feature = "scenario-isolated")]
+    ScenarioVm,
 }
 
 // A read-only bind still shares the underlying inodes. Native providers have
@@ -178,7 +238,11 @@ const FCNTL64: libc::c_long = libc::SYS_fcntl;
 
 fn file_program(role: Role) -> [libc::sock_filter; DRIVER_FCNTL.len() + 11] {
     const DENY: u32 = ERRNO | libc::EPERM as u32;
-    let unlisted = if role == Role::NativeDriver { DENY } else { ALLOW };
+    #[cfg(feature = "scenario-isolated")]
+    let vm = matches!(role, Role::Vm | Role::ScenarioVm);
+    #[cfg(not(feature = "scenario-isolated"))]
+    let vm = role == Role::Vm;
+    let unlisted = if vm { ALLOW } else { DENY };
     let mut code = [stmt(RETURN, ALLOW); DRIVER_FCNTL.len() + 11];
     code[0] = stmt(LOAD, 0);
     code[1] = jump(EQUAL, libc::SYS_flock as u32, 0, 1);
@@ -199,6 +263,14 @@ fn file_program(role: Role) -> [libc::sock_filter; DRIVER_FCNTL.len() + 11] {
 /// descriptor set. The namespace filter also rejects alternate syscall ABIs.
 pub(crate) fn restrict_workload(role: Role) -> io::Result<()> {
     pin_namespaces()?;
+    #[cfg(feature = "scenario-isolated")]
+    if matches!(role, Role::ScenarioVm | Role::ScenarioDds) { install(&mut scenario_thread_program())?; }
+    #[cfg(all(feature = "scenario-isolated", any(target_arch = "x86", target_arch = "arm")))]
+    if role == Role::ScenarioDds { return Err(io::Error::other("DDS worker requires a non-multiplexed socket ABI")); }
+    #[cfg(feature = "scenario-isolated")]
+    if role == Role::ScenarioDds { install(&mut dds_endpoint_program())?; }
+    else { install(&mut endpoint_program())?; }
+    #[cfg(not(feature = "scenario-isolated"))]
     install(&mut endpoint_program())?;
     install(&mut file_program(role))?;
     #[cfg(any(target_arch = "x86", target_arch = "arm"))]
@@ -209,7 +281,7 @@ pub(crate) fn restrict_workload(role: Role) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn eval(code: &[libc::sock_filter], arch: u32, syscall: u32, args: [u32; 2]) -> u32 {
+    fn eval(code: &[libc::sock_filter], arch: u32, syscall: u32, args: [u32; 3]) -> u32 {
         let mut acc = 0;
         let mut pc = 0;
         loop {
@@ -221,6 +293,7 @@ mod tests {
                         0 => syscall,
                         16 => args[0],
                         24 => args[1],
+                        32 => args[2],
                         _ => panic!("offset"),
                     }
                 }
@@ -232,40 +305,126 @@ mod tests {
                     };
                     pc += if yes { ins.jt } else { ins.jf } as usize;
                 }
+                0x54 => { acc &= ins.k; }
                 RETURN => return ins.k,
                 _ => panic!("instruction"),
             }
             pc += 1;
         }
     }
+
     fn evaluate(arch: u32, syscall: u32, flags: u32) -> u32 {
-        eval(&program(), arch, syscall, [flags, 0])
+        eval(&program(), arch, syscall, [flags, 0, 0])
     }
 
     #[test]
     fn only_preconnected_transports_remain_available() {
         for &call in DENIED {
-            assert_eq!(eval(&endpoint_program(), ARCH, call as u32, [0; 2]), ERRNO | libc::EPERM as u32);
+            assert_eq!(eval(&endpoint_program(), ARCH, call as u32, [0; 3]), ERRNO | libc::EPERM as u32);
         }
         for call in [libc::SYS_sendmsg, libc::SYS_recvmsg, libc::SYS_getsockopt, libc::SYS_pidfd_open] {
-            assert_eq!(eval(&endpoint_program(), ARCH, call as u32, [0; 2]), ALLOW);
+            assert_eq!(eval(&endpoint_program(), ARCH, call as u32, [0; 3]), ALLOW);
         }
         for role in [Role::Vm, Role::NativeDriver] {
             let files = file_program(role);
             let denied = ERRNO | libc::EPERM as u32;
             let lock = if role == Role::Vm { ALLOW } else { denied };
-            assert_eq!(eval(&files, ARCH, libc::SYS_flock as u32, [0; 2]), lock);
+            assert_eq!(eval(&files, ARCH, libc::SYS_flock as u32, [0; 3]), lock);
             for syscall in [libc::SYS_fcntl, FCNTL64] {
-                assert_eq!(eval(&files, ARCH, syscall as u32, [31, libc::F_GETFD as u32]), ALLOW);
-                assert_eq!(eval(&files, ARCH, syscall as u32, [31, libc::F_NOTIFY as u32]), denied);
-                assert_eq!(eval(&files, ARCH, syscall as u32, [31, libc::F_SETLK as u32]), lock);
+                assert_eq!(eval(&files, ARCH, syscall as u32, [31, libc::F_GETFD as u32, 0]), ALLOW);
+                assert_eq!(eval(&files, ARCH, syscall as u32, [31, libc::F_NOTIFY as u32, 0]), denied);
+                assert_eq!(eval(&files, ARCH, syscall as u32, [31, libc::F_SETLK as u32, 0]), lock);
             }
         }
         for operation in 0..=21 {
             let allowed = matches!(operation, 6 | 7 | 9..=17 | 19 | 20);
-            assert_eq!(eval(&socketcall_program(), ARCH, 102, [operation, 0]) == ALLOW, allowed);
+            assert_eq!(eval(&socketcall_program(), ARCH, 102, [operation, 0, 0]) == ALLOW, allowed);
         }
-        assert_eq!(eval(&socketcall_program(), ARCH, libc::SYS_read as u32, [0; 2]), ALLOW);
+        assert_eq!(eval(&socketcall_program(), ARCH, libc::SYS_read as u32, [0; 3]), ALLOW);
+    }
+
+    #[cfg(feature = "scenario-isolated")]
+    #[test]
+    fn dds_worker_can_only_create_ipv4_udp_sockets() {
+        let code = dds_endpoint_program(); let denied = ERRNO | libc::EPERM as u32;
+        let socket = |domain: i32, kind: i32, protocol: i32| eval(&code, ARCH, libc::SYS_socket as u32,
+            [domain as u32, kind as u32, protocol as u32]);
+        for flags in [0, libc::SOCK_NONBLOCK, libc::SOCK_CLOEXEC, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC] {
+            assert_eq!(socket(libc::AF_INET, libc::SOCK_DGRAM | flags, 0), ALLOW);
+            assert_eq!(socket(libc::AF_INET, libc::SOCK_DGRAM | flags, libc::IPPROTO_UDP), ALLOW);
+        }
+        for (domain, kind, protocol) in [(libc::AF_UNIX, libc::SOCK_DGRAM, 0), (libc::AF_INET6, libc::SOCK_DGRAM, 0),
+            (libc::AF_NETLINK, libc::SOCK_DGRAM, 0), (libc::AF_INET, libc::SOCK_STREAM, 0),
+            (libc::AF_INET, libc::SOCK_RAW, 0), (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_TCP),
+            (libc::AF_INET, libc::SOCK_DGRAM | 0x100, 0)] { assert_eq!(socket(domain, kind, protocol), denied); }
+        for &call in DENIED {
+            if !matches!(call, libc::SYS_socket | libc::SYS_connect | libc::SYS_bind) {
+                assert_eq!(eval(&code, ARCH, call as u32, [0; 3]), denied, "syscall {call}");
+            }
+        }
+        assert_eq!(eval(&code, ARCH, libc::SYS_connect as u32, [0; 3]), ALLOW);
+        assert_eq!(eval(&code, ARCH, libc::SYS_bind as u32, [0; 3]), ALLOW);
+    }
+
+    #[cfg(feature = "scenario-isolated")]
+    #[test]
+    fn scenario_runtime_cannot_create_descendant_processes() {
+        let code = scenario_thread_program(); let denied = ERRNO | libc::EPERM as u32;
+        assert_eq!(eval(&code, ARCH, libc::SYS_clone as u32, [libc::SIGCHLD as u32, 0, 0]), denied);
+        assert_eq!(eval(&code, ARCH, libc::SYS_clone as u32, [libc::CLONE_THREAD as u32, 0, 0]), ALLOW);
+        #[cfg(not(target_arch = "aarch64"))]
+        for call in [libc::SYS_fork, libc::SYS_vfork] { assert_eq!(eval(&code, ARCH, call as u32, [0; 3]), denied); }
+        assert_eq!(eval(&code, ARCH, libc::SYS_read as u32, [0; 3]), ALLOW);
+    }
+
+    #[cfg(all(feature = "scenario-isolated", target_arch = "x86_64"))]
+    #[test]
+    fn kernel_rejects_scenario_runtime_fork_but_allows_threads() {
+        let _lock = crate::FORK_AND_LOCK_TEST.lock().unwrap();
+        let pid = unsafe { libc::fork() }; assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                let mut ok = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && restrict_workload(Role::ScenarioVm).is_ok();
+                ok &= libc::fork() == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                let thread = std::thread::spawn(|| 42);
+                ok &= thread.join().ok() == Some(42);
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+        }
+        let mut status = 0; assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid); assert_eq!(status, 0);
+    }
+
+    #[cfg(all(feature = "scenario-isolated", target_arch = "x86_64"))]
+    #[test]
+    fn kernel_enforces_dds_worker_endpoint_and_namespace_limits() {
+        let _lock = crate::FORK_AND_LOCK_TEST.lock().unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                let mut ok = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                    && restrict_workload(Role::ScenarioDds).is_ok();
+                let udp = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                ok &= udp >= 0;
+                if udp >= 0 { libc::close(udp); }
+                for (family, kind, protocol) in [
+                    (libc::AF_INET, libc::SOCK_STREAM, 0), (libc::AF_INET, libc::SOCK_RAW, 0),
+                    (libc::AF_INET6, libc::SOCK_DGRAM, 0), (libc::AF_UNIX, libc::SOCK_DGRAM, 0),
+                    (libc::AF_NETLINK, libc::SOCK_DGRAM, 0), (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_TCP),
+                ] {
+                    let fd = libc::socket(family, kind, protocol);
+                    if fd >= 0 { libc::close(fd); ok = false; }
+                    else { ok &= io::Error::last_os_error().raw_os_error() == Some(libc::EPERM); }
+                }
+                ok &= libc::unshare(libc::CLONE_NEWNET) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                ok &= libc::setns(-1, libc::CLONE_NEWNET) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                ok &= libc::fork() == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
     }
 
     // The cross-ABI suite runs Arm under qemu-user, which cannot install a

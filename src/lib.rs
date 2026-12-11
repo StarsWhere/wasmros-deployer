@@ -33,6 +33,8 @@ mod scenario_operations;
 mod scenario_profile;
 #[cfg(feature = "scenario-isolated")]
 mod scenario_scene;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_worker;
 pub mod verdict;
 pub mod verification;
 mod workload_fs;

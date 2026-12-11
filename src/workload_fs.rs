@@ -194,6 +194,15 @@ mod detached_tests {
 }
 
 impl Root {
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn prepare_scene(libraries: &Libraries, argv: &[String], identity: (u32, u32)) -> Result<Self> {
+        let mut root = Self::prepare(libraries, argv, identity)?;
+        for name in ["/run", "/run/wros", "/run/wros/profile"] {
+            root.directories.push(staged(Path::new(name))?);
+        }
+        root.directories.sort(); root.directories.dedup();
+        Ok(root)
+    }
     pub(crate) fn prepare(libraries: &Libraries, argv: &[String], identity: (u32, u32)) -> Result<Self> {
         let mut mounts = libraries.0.clone();
         for (index, args) in argv.windows(4).enumerate().filter(|(_, args)| args[0] == "--secure" && matches!(args[1].as_str(), "module" | "named-module")) {
@@ -253,12 +262,37 @@ impl Root {
                 mounts.insert(path.clone(), Mount::new(file, path, flags)?);
             }
         }
+        Self::from_mounts(mounts, &[])
+    }
+
+    /// The worker receives only image-owned ROS libraries and the fixed ament
+    /// index. Its six sealed application credentials are staged separately;
+    /// neither the candidate VM nor this mount plan sees observer material.
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn prepare_dds_worker(libraries: &Libraries) -> Result<Self> {
+        let mut mounts = libraries.0.clone();
+        for name in ["/opt/ros/jazzy/lib", "/opt/ros/jazzy/share/ament_index/resource_index"] {
+            let path = protected_path(Path::new(name), true)?;
+            immutable_tree(&path, 262144)?;
+            if mounts.keys().any(|other| path.starts_with(other) || other.starts_with(&path)) {
+                return Err("simulation ROS library tree collides with another mount".into());
+            }
+            mounts.insert(path.clone(), Mount::new(pin(&path)?, &path, READ_ONLY)?);
+        }
+        Self::from_mounts(mounts, &["/run/wros/dds/app/enclaves/wros/application"])
+    }
+
+    fn from_mounts(mounts: BTreeMap<PathBuf, Mount>, extra: &[&str]) -> Result<Self> {
         let mut directories = BTreeSet::from([PathBuf::from("/proc"), PathBuf::from("/tmp")]);
         for (path, mount) in &mounts {
             if mount.directory { directories.insert(path.clone()); }
             for ancestor in path.ancestors().skip(1).take_while(|a| *a != Path::new("/")) {
                 directories.insert(ancestor.to_owned());
             }
+        }
+        for path in extra {
+            let path = PathBuf::from(path);
+            for ancestor in path.ancestors().take_while(|a| *a != Path::new("/")) { directories.insert(ancestor.to_owned()); }
         }
         Ok(Self { mounts: mounts.into_values().collect(), directories: directories.iter().map(|p| staged(p)).collect::<Result<_>>()? })
     }
