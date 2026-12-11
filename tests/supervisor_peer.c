@@ -42,6 +42,10 @@ static int blocked_supervisor(char **argv) {
 
 int main(int argc,char **argv) {
     if(argc>2&&!strcmp(argv[1],"--blocked-supervisor"))return blocked_supervisor(argv+2);
+    if(argc==4&&!strcmp(argv[1],"--log-color")&&!strcmp(argv[2],"disable")&&!strcmp(argv[3],"--version")) {
+        puts("  * ROSv2 robot-scene host (independent; runtime authority defaults to zero)");
+        return 0;
+    }
     setvbuf(stdout,NULL,_IONBF,0);
     if(argc<3 || getuid()==0 || getgid()==0 || prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)!=1) return 71;
     errno=0;int ownership=open("/run/wros-ownership",O_RDONLY|O_DIRECTORY);

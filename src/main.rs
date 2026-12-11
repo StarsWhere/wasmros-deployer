@@ -383,6 +383,13 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
     } else {
         None
     };
+    let features = if let Some((runtime, _)) = &execution {
+        let features = wros_deployer::runtime_features::Features::inspect(runtime, root)?;
+        features.require_scene()?;
+        Some(features)
+    } else {
+        None
+    };
     let mut journal = options
         .get("--state-directory")
         .map(|p| state::Journal::open(p, root))
@@ -525,7 +532,7 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                  driver.id,driver.vendor_version,driver.kind,driver.file,driver.digest,driver.hardware_id);
     }
     let mut runtime_check = wros_deployer::runtime_features::Check {
-        runtime: options.get("--runtime").map(|p| p.as_path()), bundle: root, features: None,
+        runtime: options.get("--runtime").map(|p| p.as_path()), bundle: root, features,
     };
     let mut prepared = Vec::with_capacity(plan.processes.len());
     let mut receipt_observed = Vec::new();
