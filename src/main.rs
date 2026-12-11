@@ -3,7 +3,7 @@ use manifest::{bundle::{Bundle, Kind}, deployment, local_file, recommendations, 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::os::unix::fs::OpenOptionsExt;
-use wros_deployer::{driver as native, guest_imports, manifest, receipt, service, state, supervisor, verdict::Signature, verification};
+use wros_deployer::{driver as native, driver_trust::DriverTrust, guest_imports, manifest, receipt, service, state, supervisor, verdict::Signature, verification};
 
 mod review;
 mod wasm_library_admission;
@@ -89,13 +89,31 @@ fn binding(
             add(sha256(std::fs::File::open(signer).map_err(|e| e.to_string())?)?.as_bytes());
         }
     }
+    for (name, path) in options.iter().filter(|(name, _)| name.starts_with("--driver-trust:")) {
+        let id = name.strip_prefix("--driver-trust:").unwrap();
+        let driver = plan.drivers.iter().find(|driver| driver.id == id).ok_or("driver trust policy names an absent driver")?;
+        DriverTrust::load(path, Some(root), &driver.digest)?;
+        let policy = verification::protected(path, root, false)?;
+        add(b"unsigned driver trust policy");
+        add(id.as_bytes());
+        add(policy.as_os_str().as_encoded_bytes());
+        add(sha256(std::fs::File::open(policy).map_err(|e| e.to_string())?)?.as_bytes());
+    }
     Ok(format!("{:x}", h.finalize()))
 }
 
 fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
-    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
+    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer verify-driver-trust POLICY DRIVER_SHA256\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 | --driver-trust ID=POLICY for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
     let mut args = std::env::args().skip(1);
     let action = args.next().ok_or(usage)?;
+    if action == "verify-driver-trust" {
+        let policy = args.next().ok_or("expected a protected driver trust policy and driver SHA-256")?;
+        let digest = args.next().ok_or("expected a protected driver trust policy and driver SHA-256")?;
+        if args.next().is_some() { return Err("unexpected driver trust verification argument".into()); }
+        DriverTrust::load(std::path::Path::new(&policy), None, &digest)?;
+        println!("VALID-DRIVER-TRUST-ATTESTATION");
+        return Ok(());
+    }
     if action == "receipt-schema" {
         if args.next().is_some() { return Err(usage.into()); }
         print!("{}", include_str!("../protocol/deployment-observation-v1.schema.json"));
@@ -245,6 +263,13 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                 .is_some()
             {
                 return Err("duplicate signature exception for one ELF driver".into());
+            }
+        } else if matches!(action.as_str(), "verify" | "run") && key == "--driver-trust" {
+            let value = args.next().ok_or("missing driver trust policy")?;
+            let (id, path) = value.split_once('=').ok_or("invalid driver trust policy")?;
+            if !manifest::libraries::identifier(id) || path.is_empty() ||
+                options.insert(format!("--driver-trust:{id}"), std::path::PathBuf::from(path)).is_some() {
+                return Err("invalid or duplicate driver trust policy".into());
             }
         } else if key == "--policy-root" || key == "--runtime"
             || matches!(action.as_str(), "verify" | "run") && key == "--elf-verifier"
@@ -434,8 +459,15 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             ));
         }
     }
+    for name in options.keys().filter(|name| name.starts_with("--driver-trust:")) {
+        let id = name.strip_prefix("--driver-trust:").unwrap();
+        if !plan.drivers.iter().any(|driver| driver.id == id) { return Err("driver trust policy names an absent driver".into()); }
+        if elf_exceptions.contains_key(id) { return Err("driver trust and signature waiver cannot be combined".into()); }
+    }
     let mut native_launches = BTreeMap::new();
     for driver in &plan.drivers {
+        let trust = options.get(&format!("--driver-trust:{}", driver.id))
+            .map(|path| DriverTrust::load(path, Some(root), &driver.digest)).transpose()?;
         if let Some((_, kind)) = elf_exceptions.get(&driver.id) {
             review::show_signature_exception(*kind, &driver.id, risk_report);
         }
@@ -448,10 +480,13 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                      driver.id, vm, attachment.alias, attachment.sandbox, attachment.identity,
                      attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_millis);
             let exception = elf_exceptions.get(&driver.id).map(|(_, kind)| *kind);
-            let admitted = verification::NativeAdmission::prepare(elf, root, &bundle, policies, driver, exception)
+            let trusted_unsigned = trust.is_some();
+            let admitted = verification::NativeAdmission::prepare(elf, root, &bundle, policies, driver, exception, trust)
                 .map_err(|error| format!("ELF driver {:?}: {error}", driver.id))?;
             println!("INFO Driver {:?} preflight {:?} for SHA256 {}", driver.id, admitted.verdict(), driver.digest);
-            if admitted.verdict() != Signature::Verified {
+            if trusted_unsigned {
+                println!("INFO Unsigned driver {:?} has a verified independent source and two-person trust attestation", driver.id);
+            } else if admitted.verdict() != Signature::Verified {
                 eprintln!("WARNING: {:?} ELF launch authorized by explicit exception for {:?} at SHA256 {}",
                           admitted.verdict(), driver.id, driver.digest);
             }
@@ -464,7 +499,11 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                 .ok_or("verify requires --elf-verifier for native drivers")?;
             let verdict = verification::verify_driver(elf, scratch, root, &bundle, policies, driver)
                 .map_err(|error| format!("ELF driver {:?}: {error}", driver.id))?;
-            if verdict == Signature::Verified {
+            if let Some(trust) = &trust {
+                if verdict != Signature::Unsigned { return Err("driver trust applies only to a confirmed unsigned image".into()); }
+                trust.verify()?;
+                println!("INFO Unsigned driver {:?} has a verified independent source and two-person trust attestation", driver.id);
+            } else if verdict == Signature::Verified {
                 println!("INFO ELF CMS signature verified for driver {:?}", driver.id);
             } else if elf_exceptions
                 .get(&driver.id)
@@ -477,6 +516,8 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                     verdict, driver.id
                 ));
             }
+        } else if trust.is_some() {
+            return Err("trusted unsigned driver requires an ELF verifier".into());
         } else if sha256(local_file(&bundle, &driver.file)?)? != driver.digest {
             return Err(format!("driver digest mismatch for {}", driver.id));
         }

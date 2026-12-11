@@ -317,6 +317,7 @@ pub struct NativeAdmission {
     signer_digest: String,
     bundle: PathBuf,
     verdict: Signature,
+    trust: Option<crate::driver_trust::DriverTrust>,
 }
 
 impl NativeAdmission {
@@ -327,6 +328,7 @@ impl NativeAdmission {
         policies: &Path,
         driver: &DriverArtifact,
         exception: Option<Signature>,
+        trust: Option<crate::driver_trust::DriverTrust>,
     ) -> Result<Self> {
         if driver.kind != "executable" {
             return Err("native launch requires an ELF executable".into());
@@ -336,11 +338,16 @@ impl NativeAdmission {
         let signer = policy(policies, driver.elf_signer.as_ref().ok_or("missing ELF signer policy")?, bundle)?;
         let signer_digest = crate::manifest::sha256(crate::manifest::open_regular(&signer, crate::manifest::MAX_XML)?)?;
         let image = FrozenFile::copy_with(local_file(directory, &driver.file)?, MAX_MODULE, Some(&driver.digest), true)?;
-        let mut admitted = Self { image, verifier, signer, signer_digest, bundle: bundle.into(), verdict: Signature::Verified };
+        if trust.is_some() && exception.is_some() { return Err("driver trust and signature waiver cannot be combined".into()); }
+        let mut admitted = Self { image, verifier, signer, signer_digest, bundle: bundle.into(), verdict: Signature::Verified, trust };
         let verdict = admitted.verify(true)?;
-        if verdict != Signature::Verified && exception != Some(verdict) {
+        if admitted.trust.is_some() && verdict != Signature::Unsigned {
+            return Err("driver trust applies only to a confirmed unsigned image".into());
+        }
+        if verdict != Signature::Verified && exception != Some(verdict) && !(verdict == Signature::Unsigned && admitted.trust.is_some()) {
             return Err(format!("{verdict:?} ELF signature rejected for {:?}", driver.id));
         }
+        if let Some(trust) = &admitted.trust { trust.verify()?; }
         admitted.verdict = verdict;
         Ok(admitted)
     }
@@ -350,6 +357,7 @@ impl NativeAdmission {
     }
 
     pub(crate) fn reverify(&self) -> Result<()> {
+        if let Some(trust) = &self.trust { trust.verify()?; }
         if self.verify(false)? != self.verdict {
             return Err("ELF verification outcome changed after review".into());
         }

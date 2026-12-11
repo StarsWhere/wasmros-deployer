@@ -4,6 +4,7 @@ pub mod cgroup;
 pub mod containment;
 pub mod devices;
 pub mod driver;
+pub mod driver_trust;
 pub mod guest_imports;
 pub mod import_permissions;
 pub mod manifest;
