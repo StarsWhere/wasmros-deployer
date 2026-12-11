@@ -21,6 +21,10 @@ pub mod supervisor;
 pub mod guest_observation;
 #[cfg(feature = "scenario-isolated")]
 pub mod simulation_dds;
+#[cfg(feature = "scenario-isolated")]
+pub mod scenario_crash;
+#[cfg(feature = "scenario-isolated")]
+pub mod scenario_driver_leases;
 pub mod verdict;
 pub mod verification;
 mod workload_fs;
