@@ -25,6 +25,14 @@ pub mod simulation_dds;
 pub mod scenario_crash;
 #[cfg(feature = "scenario-isolated")]
 pub mod scenario_driver_leases;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_network;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_operations;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_profile;
+#[cfg(feature = "scenario-isolated")]
+mod scenario_scene;
 pub mod verdict;
 pub mod verification;
 mod workload_fs;
