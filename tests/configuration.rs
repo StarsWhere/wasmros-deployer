@@ -361,6 +361,9 @@ fn routes_sharing_a_vm_have_independent_ownership_and_a_single_registry_budget()
     let with_budget = |bytes| xml.replace("module=", &format!(r#"driver-budget-bytes="{bytes}" module="#));
     assert!(deployment(&with_budget(per_route * 2)).is_ok());
     assert!(deployment(&with_budget(per_route * 2 - 1)).is_err());
+    let conflict = xml.replace(r#"hardware-id="h102""#, r#"hardware-id="h101""#);
+    assert_eq!(deployment(&conflict).unwrap_err(), "driver hardware owner conflict");
+    assert_ne!(deployment(&conflict.replace("sensor102", "sensor101")).unwrap_err(), "driver hardware owner conflict");
     for denied in [
         xml.replace("sensor102", "sensor101"),
         xml.replace("drivers/d102", "drivers/d101"),

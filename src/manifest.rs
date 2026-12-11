@@ -447,7 +447,6 @@ pub fn deployment(s: &str) -> Result<Deployment> {
     let mut processes = Vec::new();
     let mut drivers = Vec::new();
     let mut supervisor = None;
-    let mut hardware = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for node in root.children().filter(Node::is_element) {
         if node.tag_name().name() == "supervisor" {
@@ -512,7 +511,6 @@ pub fn deployment(s: &str) -> Result<Deployment> {
                 || !id(name)
                 || !id(key)
                 || !ids.insert(name)
-                || !hardware.insert(key)
                 || !matches!(kind, "shared-library" | "executable")
                 || digest.len() != 64
                 || !digest
@@ -521,7 +519,7 @@ pub fn deployment(s: &str) -> Result<Deployment> {
                 || version.len() > 128
                 || !version.bytes().all(|b| b.is_ascii_graphic())
             {
-                return Err("invalid driver or conflicting hardware owner".into());
+                return Err("invalid driver".into());
             }
             let mut children = node.children().filter(Node::is_element);
             let attachment = children.next().map(driver_attachment).transpose()?;
@@ -707,6 +705,10 @@ pub fn deployment(s: &str) -> Result<Deployment> {
         if *total > vm.driver_budget_bytes || provider_bytes > attachment.memory_bytes {
             return Err("attachment message buffers exceed the aggregate VM or individual provider memory budget".into());
         }
+    }
+    let mut hardware = BTreeSet::new();
+    if drivers.iter().any(|driver| !hardware.insert(&driver.hardware_id)) {
+        return Err("driver hardware owner conflict".into());
     }
     Ok(Deployment {
         id: name.into(),
