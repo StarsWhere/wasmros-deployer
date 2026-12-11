@@ -54,6 +54,32 @@ sha256sum driver.signed.so
 
 默认拒绝无签名和签名错误的 ELF。`verify` 和显式 `run` 分别用 `--allow-unsigned-elf DRIVER=SHA256` 和 `--allow-invalid-elf-signature DRIVER=SHA256` 放行匹配驱动 ID、完整摘要和拒绝原因的制品，并显示警告。即使文件内容相同，每个驱动 ID 也须单独放行。Wasm 同样按 VM ID 分别放行。损坏的封装、信任错误和未知验签失败仍会拒绝。管理员须从固定的 ELF 信任库移除已吊销或失陷的证书。
 
+对有独立来源声明和两人批准证明的无签名驱动，操作员可改用
+`--driver-trust DRIVER=/protected/driver.policy`。受保护策略固定证明文件、两把原始
+32 字节 Ed25519 公钥、发布范围和驱动摘要。`verify-driver-trust POLICY SHA256` 只检查证明；
+`verify` 和 `run` 还要求原生 ELF 验证器确认实际密封映像确实无签名。启动前再次检查证明，
+内容改变、过期或范围不符均拒绝；签名错误不能转为无签名。策略各行顺序如下：
+
+```text
+WROS-DRIVER-TRUST-POLICY-1
+document=/protected/driver.proof
+document_sha256=证明文件SHA256
+operator_key=/protected/operator.pub
+issuer_key=/protected/resources.pub
+workspace_id=空间UUID
+project_id=项目UUID
+resource_id=资源UUID
+release_id=发布版本UUID
+operation_id=发布操作UUID
+policy_revision=策略修订
+manifest_sha256=清单SHA256
+driver_file_id=驱动文件UUID
+driver_sha256=驱动文件SHA256
+```
+
+使用分离 WSEA v2 证据时，受保护模块策略固定每个附件的路径和摘要。部署器将这些文件交给
+独立验证器，并以只读方式挂入 VM 供第二次验证；文件权限须允许指定的 VM 身份读取。
+
 ### 启动只读原生提供方
 
 在可执行类型的 `<driver kind="executable" ...>` 下声明与 VM 的连接。
@@ -79,7 +105,7 @@ sha256sum driver.signed.so
 
 受信本地调用方可在 `run` 或 `authorize` 时传入 `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`，以及按顺序排列的 `--receipt-module main:名称=SHA256` 和 `--receipt-module library:名称=SHA256`。描述符必须是专用的可写管道或已连接的 Unix 流。此对接仅支持一个 VM、至多七个库且不包含原生驱动。部署器重新计算密封镜像摘要，核对模块顺序与本地生效策略，再发送有界 JSONL 观测；`wros-deployer receipt-schema` 输出权威 JSON Schema。`awaiting_approval` 后紧跟指定数量的 `permission_plan` 建议项，记录存在时也会给出旧决定；建议不代表批准。流在终止观测前关闭时必须对账。兼容的解释器 VM 在主模块实际调用 WASI 时可通过私有通道提供证明，摘要与密封主模块一致时才发送 `running`。旧 VM、其他执行后端、没有观测到调用的客体或启用崩溃重启的部署可能没有 `running` 观测；此状态不表示健康或业务就绪。持久 `resume` 可以只启动其中一部分，不产生此类回执。
 
-`run` 要求部署监管进程具有 root 身份，并使用外部服务管理器预先交付的 cgroup v2 子树。各 VM 和原生提供方使用互不相同的非 root 用户和组。操作员为 WROS 预留专用系统身份，部署器通过[宿主身份所有权登记](host-identities.md)拒绝共享登记目录的管理进程之间发生身份冲突。验签器和 VM 可执行文件必须位于提交包之外的受保护路径。
+`run` 要求部署监管进程具有 root 身份，并使用外部服务管理器预先交付的 cgroup v2 子树。各 VM 和原生提供方使用互不相同的非 root 用户和组。操作员为 WROS 预留专用系统身份，部署器通过[宿主身份所有权登记](host-identities.md)拒绝共享登记目录的管理进程之间发生身份冲突。验签器和 VM 可执行文件必须位于提交包之外的受保护路径。选定的 VM 必须允许非特权身份执行并提供 ROSv2 场景能力；部署器在启动提供方前检查该能力。
 
 ```xml
 <deployment id="cell">
@@ -99,7 +125,7 @@ wros-deployer run deployment.xml --policy-root /protected/policies \
   --cgroup-parent /sys/fs/cgroup/wros.service/workloads
 ```
 
-父 cgroup 必须是无直属进程的 domain，由 root 持有且禁止组及其他用户写入；`memory.max` 必须有限，`memory.swap.max` 必须为零，`cgroup.subtree_control` 已启用 `cpu`、`memory`、`pids`。部署器只创建自己独占的 `wros-部署名/vm-实例名` 子组，不修改祖先组。未启用持久化状态时，已有部署目录会被拒绝，包括监管进程崩溃后尚未清理的目录。下面的持久化恢复路径持有独占锁，只能回收之前已批准的实例集合。各 VM 的内存预算总和不得超出父组上限。部署器和最终监督者须使用另外受限的组，并预留各自的映像、验签缓冲和日志内存。内核缺少 `cgroup.kill`、pidfd、`close_range`、memfd 封存或所需 namespace 时，启动失败，不降低隔离要求。
+父 cgroup 必须是无直属进程的 domain，由 root 持有且禁止组及其他用户写入；`memory.max` 必须有限，`memory.swap.max` 必须为零，`cgroup.subtree_control` 已启用 `cpu`、`memory`、`pids`。部署器只创建自己独占的 `wros-部署名/vm-实例名` 子组，不修改祖先组。未启用持久化状态时，已有部署目录会被拒绝，包括监管进程崩溃后尚未清理的目录。下面的持久化恢复路径持有独占锁，只能回收之前已批准的实例集合。各 VM 的内存预算总和不得超出父组上限。部署器和最终监督者须使用另外受限的组，并预留各自的映像、验签缓冲和日志内存。内核缺少 `cgroup.kill`、pidfd、`close_range`、memfd 封存或所需 namespace 时，启动失败，不降低隔离要求；原生 attachment 还要求 procfs 提供时间命名空间条目。
 
 子进程先进入对应 cgroup，再创建 network、IPC、UTS、mount、cgroup namespace，清空附加组，设置非 root 的真实、有效和保存 UID/GID，并启用 `no_new_privs`。部署器从封存的准入映像复制字节到私有 tmpfs 的 `/tmp/wros-admitted.wasm`，在执行 VM 前将文件系统设为只读。tmpfs 上限为 257 MiB，实际分配计入子进程的 cgroup。VM 原有的拒绝符号链接规则继续生效。日志管道归最终 VM 用户所有，使日志库在降权后能重新打开自身管道。其他非指定描述符在执行时关闭。这提供资源和部分操作系统隔离，不等于完整的文件系统或系统调用沙盒。
 

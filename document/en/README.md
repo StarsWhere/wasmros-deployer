@@ -63,6 +63,37 @@ sha256sum driver.signed.so
 
 Unsigned and invalidly signed ELFs fail by default. In `verify` and explicit `run`, `--allow-unsigned-elf DRIVER=SHA256` and `--allow-invalid-elf-signature DRIVER=SHA256` select separate, digest-bound exceptions and emit warnings. Specify an exception separately for each affected driver ID even when drivers use identical bytes. Wasm exceptions likewise require a decision for each VM ID. Malformed envelopes, missing trust and unknown verifier errors fail even with an exception. Administrators must remove revoked or compromised certificates from the pinned ELF trust store.
 
+For an unsigned driver with an independently issued source and two-person approval,
+the operator can instead supply `--driver-trust DRIVER=/protected/driver.policy`.
+The protected policy pins the proof file, both raw 32-byte Ed25519 public keys,
+the release scope and the driver digest. `verify-driver-trust POLICY SHA256`
+checks the attestation alone; `verify` and `run` also require the native ELF
+verifier to identify the actual frozen image as unsigned. A modified, expired or
+out-of-scope proof is rejected again before launch. A signature failure cannot
+use this path as an unsigned result. The policy contains these ordered lines:
+
+```text
+WROS-DRIVER-TRUST-POLICY-1
+document=/protected/driver.proof
+document_sha256=PROOF_SHA256
+operator_key=/protected/operator.pub
+issuer_key=/protected/resources.pub
+workspace_id=WORKSPACE_UUID
+project_id=PROJECT_UUID
+resource_id=RESOURCE_UUID
+release_id=RELEASE_UUID
+operation_id=PUBLICATION_OPERATION_UUID
+policy_revision=REVISION
+manifest_sha256=MANIFEST_SHA256
+driver_file_id=FILE_UUID
+driver_sha256=DRIVER_SHA256
+```
+
+For detached WSEA v2 evidence, the protected module policy fixes each attachment
+path and digest. The deployer supplies those files to the independent verifier
+and mounts them read-only for the VM's second verification; their permissions
+must permit the selected VM identity to read them.
+
 ### Launch a read-only native provider
 
 Add an attachment inside the driver's `<driver kind="executable" ...>` element.
@@ -87,7 +118,7 @@ For a Hub handoff, an operator can first run `authorize` with the exact same dep
 
 An integrated trusted caller may supply `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`, followed by ordered `--receipt-module main:NAME=SHA256` and `--receipt-module library:NAME=SHA256` arguments to `run` or `authorize`. The descriptor must be a dedicated writable pipe or connected Unix stream. This integration accepts one VM, up to seven libraries and no native drivers. The deployer hashes each sealed image, compares the exact module order and the reviewed effective policy against the handoff, and sends bounded JSONL observations. `wros-deployer receipt-schema` outputs their authoritative JSON Schema. `awaiting_approval` is followed by the stated number of `permission_plan` proposals, including a prior decision when recorded; these are not approvals. A closed stream without a terminal observation requires reconciliation. A compatible interpreter VM may emit a private proof when its actual main module makes a WASI call; `running` requires that proof to match the sealed main digest. Older VMs, other backends, guests without an observed call and crash-restarting deployments may have no `running` observation. It does not assert health or business readiness. Durable `resume` can select a subset and does not issue these receipts.
 
-The `run` command requires a root deployment supervisor and an independently provisioned cgroup v2 subtree. VM instances and providers run with distinct non-root identities. The operator reserves those OS identities for WROS. The deployer enforces [host-wide identity ownership](host-identities.md) across managers sharing the registry. Runtime and verifier executables must be protected files outside the submitted bundle.
+The `run` command requires a root deployment supervisor and an independently provisioned cgroup v2 subtree. VM instances and providers run with distinct non-root identities. The operator reserves those OS identities for WROS. The deployer enforces [host-wide identity ownership](host-identities.md) across managers sharing the registry. Runtime and verifier executables must be protected files outside the submitted bundle. The selected VM must be executable by an unprivileged identity and report the ROSv2 scene host; the deployer checks this before starting a provider.
 
 ```xml
 <deployment id="cell">
@@ -107,7 +138,7 @@ wros-deployer run deployment.xml --policy-root /protected/policies \
   --cgroup-parent /sys/fs/cgroup/wros.service/workloads
 ```
 
-The parent cgroup must be an empty domain, owned by root without group/other write access, with finite `memory.max`, zero `memory.swap.max`, and `cpu`, `memory` and `pids` enabled in `cgroup.subtree_control`. It remains owned by the service manager. The deployer creates its exclusive `wros-DEPLOYMENT` tree with separate VM and driver children. Without durable state, a pre-existing deployment directory is rejected, including leftovers from a dead supervisor. The separately locked recovery path below can reclaim only the exact previously approved instance set. The aggregate VM and driver memory reservations must fit the supplied parent. Keep the deployer and ultimate supervisor in separate bounded groups with their own memory headroom. Resource accounting for their images, verification buffers and logs is additional to VM reservations. Linux must support `cgroup.kill`, pidfds, `close_range`, memfd seals and the requested namespaces; unsupported isolation fails before guest execution.
+The parent cgroup must be an empty domain, owned by root without group/other write access, with finite `memory.max`, zero `memory.swap.max`, and `cpu`, `memory` and `pids` enabled in `cgroup.subtree_control`. It remains owned by the service manager. The deployer creates its exclusive `wros-DEPLOYMENT` tree with separate VM and driver children. Without durable state, a pre-existing deployment directory is rejected, including leftovers from a dead supervisor. The separately locked recovery path below can reclaim only the exact previously approved instance set. The aggregate VM and driver memory reservations must fit the supplied parent. Keep the deployer and ultimate supervisor in separate bounded groups with their own memory headroom. Resource accounting for their images, verification buffers and logs is additional to VM reservations. Linux must support `cgroup.kill`, pidfds, `close_range`, memfd seals and the requested namespaces; native attachments also require the time namespace entry in procfs. Unsupported isolation fails before guest execution.
 
 Every child first joins its assigned group, creates network, IPC, UTS, mount and cgroup namespaces, drops supplementary groups and all real/effective/saved IDs, and enables `no_new_privs`. Immutable bytes from the sealed admission image are copied to `/tmp/wros-admitted.wasm` inside a private tmpfs, then the filesystem becomes read-only before guest execution. The tmpfs limit is 257 MiB and its allocated memory is charged to the child's cgroup. The ordinary VM no-follow loader continues to reject symlinks. The underlying executable and admitted source remain pinned. Log pipes are owned by the final guest identity so the VM can reopen its own diagnostics after dropping privileges. Other inherited descriptors close on exec. This isolates resource accounting and selected OS namespaces; it is not a complete filesystem or syscall sandbox.
 
