@@ -297,7 +297,7 @@ mod tests {
         fs::write(&key_path, key.verifying_key().to_bytes()).unwrap(); fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400)).unwrap();
         let context = Context { run: "4f5e3d2c-1234-4def-89ab-001122334455".into(), attempt: "12345678-1234-4def-89ab-001122334455".into(),
             generation: 1, job: "a".repeat(64), candidate: "b".repeat(64) };
-        let when = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 60) as libc::time_t;
+        let when = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 60).try_into().unwrap();
         let mut time: libc::tm = unsafe { std::mem::zeroed() };
         assert!(!unsafe { libc::gmtime_r(&when, &mut time) }.is_null());
         let expires = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z", time.tm_year+1900,time.tm_mon+1,time.tm_mday,time.tm_hour,time.tm_min,time.tm_sec);

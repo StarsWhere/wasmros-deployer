@@ -1,10 +1,10 @@
 //! First-stage offline WSEA admission on the exact reviewed Wasm bytes.
 use crate::manifest::{local_file, DriverArtifact, Result};
 use crate::verdict::Signature;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,37 @@ pub fn protected(path: &Path, bundle: &Path, directory: bool) -> Result<PathBuf>
     Ok(real)
 }
 
+/// Detect unmapped host-root ownership (`overflowuid`) inside an unprivileged
+/// user namespace when neither `0` nor `overflowuid` is mapped and the caller
+/// has no write permission on the ancestor directory.
+fn unmapped_host_root_uid(euid: u32) -> Option<u32> {
+    let overflow: u32 = fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if overflow == 0 || overflow == euid {
+        return None;
+    }
+    let map = fs::read_to_string("/proc/self/uid_map").ok()?;
+    let mut lines = 0usize;
+    for line in map.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(inside_raw) = cols.next() else {
+            continue;
+        };
+        let inside: u32 = inside_raw.parse().ok()?;
+        let _outside: u32 = cols.next()?.parse().ok()?;
+        let count: u32 = cols.next()?.parse().ok()?;
+        let end = inside.saturating_add(count);
+        if (inside..end).contains(&0) || (inside..end).contains(&overflow) {
+            return None;
+        }
+        lines += 1;
+    }
+    (lines > 0).then_some(overflow)
+}
+
 /// Check a locally configured path whose caller does not consume a bundle.
 pub(crate) fn protected_path(path: &Path, directory: bool) -> Result<PathBuf> {
     let real = path.canonicalize().map_err(|e| e.to_string())?;
@@ -32,11 +63,21 @@ pub(crate) fn protected_path(path: &Path, directory: bool) -> Result<PathBuf> {
         return Err(format!("expected a protected absolute path: {path:?}"));
     }
     let uid = unsafe { libc::geteuid() };
+    let unmapped_root = unmapped_host_root_uid(uid);
     for ancestor in real.ancestors() {
         let info = fs::symlink_metadata(ancestor).map_err(|e| e.to_string())?;
         let sticky =
             ancestor != real && info.is_dir() && info.uid() == 0 && info.mode() & 0o1000 != 0;
-        if !(info.uid() == 0 || info.uid() == uid) || (info.mode() & 0o022 != 0 && !sticky) {
+        let unmapped_ok = if unmapped_root == Some(info.uid()) && (info.mode() & 0o1022) == 0 {
+            let c_path =
+                std::ffi::CString::new(ancestor.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) != 0 }
+        } else {
+            false
+        };
+        if !(info.uid() == 0 || info.uid() == uid || unmapped_ok)
+            || (info.mode() & 0o022 != 0 && !sticky)
+        {
             return Err(format!("untrusted permissions or owner: {ancestor:?}"));
         }
     }
@@ -120,8 +161,8 @@ fn create_snapshot(scratch: &Path, mut input: File, digest: &str, suffix: &str) 
         return Err("invalid module type or size".into());
     }
     let mut total = 0u64;
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 32768];
+    let mut hash = crate::fast_sha256::FastSha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = input.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -134,7 +175,7 @@ fn create_snapshot(scratch: &Path, mut input: File, digest: &str, suffix: &str) 
         hash.update(&buf[..n]);
         copy.write_all(&buf[..n]).map_err(|e| e.to_string())?;
     }
-    if format!("{:x}", hash.finalize()) != digest {
+    if hash.finalize_hex() != digest {
         return Err("module snapshot digest mismatch".into());
     }
     Ok(snapshot)
@@ -179,9 +220,9 @@ impl FrozenFile {
             return Err(std::io::Error::last_os_error().to_string());
         }
         let mut target = unsafe { File::from_raw_fd(fd) };
-        let mut hash = Sha256::new();
+        let mut hash = crate::fast_sha256::FastSha256::new();
         let mut total = 0u64;
-        let mut buf = [0u8; 32768];
+        let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = source.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
@@ -196,7 +237,7 @@ impl FrozenFile {
             hash.update(&buf[..n]);
             target.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         }
-        if expected.is_some_and(|e| e != format!("{:x}", hash.finalize())) {
+        if expected.is_some_and(|e| e != hash.finalize_hex()) {
             return Err("immutable snapshot digest mismatch".into());
         }
         let mut seals =
@@ -312,6 +353,46 @@ fn elf_outcome(status: ExitStatus, reason: &[u8]) -> Option<Signature> {
         (Some(3), b"ELF verification: driver signature invalid or signer is not the host-pinned certificate\n") => Some(Signature::Invalid),
         _ => None,
     }
+}
+
+pub fn verify_elf_path(
+    verifier: &Path,
+    signer: &Path,
+    kind: &str,
+    elf_path: &Path,
+) -> Result<Signature> {
+    let mut cmd = Command::new(verifier);
+    cmd.arg("--verify-elf-driver")
+        .arg(kind)
+        .arg(elf_path)
+        .arg(signer);
+    verify_with(cmd, elf_outcome, false)
+}
+
+pub fn verify_elf_stream(
+    verifier: &Path,
+    signer: &Path,
+    kind: &str,
+    file: File,
+    expected_digest: Option<&str>,
+) -> Result<Signature> {
+    let image = FrozenFile::copy_with(file, 512 * 1024 * 1024, expected_digest, false)?;
+    let image = FrozenFile(crate::supervisor::retained(image.0)?);
+    let image_fd = image.0.as_raw_fd();
+    let mut cmd = Command::new(verifier);
+    cmd.arg("--verify-elf-driver")
+        .arg(kind)
+        .arg(image.path())
+        .arg(signer);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(image_fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    verify_with(cmd, elf_outcome, false)
 }
 
 /// Exact launch bytes and the trusted verifier selected during initial admission.
@@ -477,6 +558,79 @@ fn read_verifier_pipe(pipe: impl Read + AsRawFd, description: &str) -> Result<Ve
     Ok(output)
 }
 
+pub(crate) fn wait_child_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<ExitStatus> {
+    if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        return Ok(status);
+    }
+    let deadline = Instant::now() + timeout;
+    #[cfg(target_os = "linux")]
+    let pidfd = {
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
+        if raw >= 0 {
+            Some(unsafe { File::from_raw_fd(raw as i32) })
+        } else {
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pidfd: Option<File> = None;
+
+    if let Some(pidfd_file) = pidfd {
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out".into());
+            }
+            let rem_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd: pidfd_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            if rc < 0 {
+                break;
+            }
+        }
+    }
+
+    let mut backoff = Duration::from_micros(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out".into());
+                }
+                thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(1));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("interrupted: {e}"));
+            }
+        }
+    }
+}
+
 fn verify_with_receipt(
     mut cmd: Command,
     classify: impl Fn(ExitStatus, &[u8]) -> Option<Signature>,
@@ -493,35 +647,25 @@ fn verify_with_receipt(
         cmd.get_args().collect::<Vec<_>>()
     ); }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let end = Instant::now() + VERIFY_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                if let Some(id) = expected_id {
-                    let pipe = child.stdout.take().ok_or("missing named WSEA receipt")?;
-                    let receipt = read_verifier_pipe(pipe, "named WSEA receipt")?;
-                    if !named_receipt(&receipt, id) {
-                        return Err(format!("verified WSEA identity does not match declared module-id {id:?}"));
-                    }
-                }
-                return Ok(Signature::Verified);
-            }
-            Ok(Some(status)) => {
-                let pipe = child.stderr.take().ok_or("missing verifier diagnostic")?;
-                let reason = read_verifier_pipe(pipe, "verifier diagnostic")?;
-                if audit {
-                    eprintln!("Verifier rejection: {:?}", String::from_utf8_lossy(&reason));
-                }
-                return classify(status, &reason)
-                    .ok_or_else(|| format!("unclassified verification, trust or policy failure: {:?}", String::from_utf8_lossy(&reason)));
-            }
-            Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(5)),
-            other => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("verifier interrupted or timed out: {other:?}"));
+    let status = wait_child_bounded(&mut child, VERIFY_TIMEOUT)
+        .map_err(|e| format!("verifier {e}"))?;
+    if status.success() {
+        if let Some(id) = expected_id {
+            let pipe = child.stdout.take().ok_or("missing named WSEA receipt")?;
+            let receipt = read_verifier_pipe(pipe, "named WSEA receipt")?;
+            if !named_receipt(&receipt, id) {
+                return Err(format!("verified WSEA identity does not match declared module-id {id:?}"));
             }
         }
+        Ok(Signature::Verified)
+    } else {
+        let pipe = child.stderr.take().ok_or("missing verifier diagnostic")?;
+        let reason = read_verifier_pipe(pipe, "verifier diagnostic")?;
+        if audit {
+            eprintln!("Verifier rejection: {:?}", String::from_utf8_lossy(&reason));
+        }
+        classify(status, &reason)
+            .ok_or_else(|| format!("unclassified verification, trust or policy failure: {:?}", String::from_utf8_lossy(&reason)))
     }
 }
 

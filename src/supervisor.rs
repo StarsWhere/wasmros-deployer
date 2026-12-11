@@ -647,16 +647,19 @@ impl Session<'_> {
         let mut bootstraps = Vec::with_capacity(launch.drivers.len());
         let mut arguments = Vec::new();
         let mut inherited = Vec::new();
-        let mut scene_setup: Option<(i32, i32)> = None;
+        #[cfg(not(feature = "scenario-isolated"))]
+        let scene_setup = None;
         #[cfg(feature = "scenario-isolated")]
-        if let Some(scene) = &mut self.scene {
+        let scene_setup = if let Some(scene) = &mut self.scene {
             if index != 0 { return Err("simulation SROS scene is bound to exactly one VM".into()); }
             let group = self.hierarchy.children.get(self.scene_group.ok_or("simulation worker cgroup missing")?).ok_or("simulation worker cgroup missing")?;
             group.drain(STOP_SETTLE)?;
             scene.start_worker(group.enrollment()?)?;
             let (scene_args, scene_fds, setup) = scene.runtime_arguments(launch)?;
-            arguments.extend(scene_args); inherited.extend(scene_fds); scene_setup = Some(setup);
-        }
+            arguments.extend(scene_args);
+            inherited.extend(scene_fds);
+            Some(setup)
+        } else { None };
         for (driver, group) in launch.drivers.iter().zip(self.driver_groups[index].clone()) {
             self.check_start()?;
             let group = &self.hierarchy.children[group];
@@ -980,9 +983,10 @@ fn run_reserved_observing_inner(
     crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
     drained: Option<&mut dyn FnMut(&str) -> Result<()>>, dds: Option<SimulationDdsHooks<'_>>,
 ) -> Result<()> {
-    let mut required = self::identities(launches)?;
+    #[cfg(not(feature = "scenario-isolated"))]
+    let required = self::identities(launches)?;
     #[cfg(feature = "scenario-isolated")]
-    if dds.is_some() { required.push((crate::scenario_worker::UID, crate::scenario_worker::GID)); }
+    let required = if dds.is_some() { simulation_dds_identities(launches)? } else { self::identities(launches)? };
     identities.check_ids(cgroup, deployment, required)?;
     if launches.iter().any(|l| !l.drivers.is_empty())
         && (journal.is_some() || launches.iter().any(|l| l.process.boot_start || l.process.crash_restart))

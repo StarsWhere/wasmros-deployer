@@ -55,6 +55,74 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
     for (ns, field) in unique {
         let key = match ns {
             "uwvm_ros_v2" => field.to_owned(),
+            crate::agibot::AGILEX_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::BOOSTER_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::BOSTON_DYNAMICS_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::CLEARPATH_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::DEEP_ROBOTICS_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::DOBOT_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::DOOSAN_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::ELEPHANT_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::FANUC_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::FLEXIV_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::FOURIER_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::FRANKA_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::HELLO_ROBOT_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::KINOVA_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::KUKA_NAMESPACE if matches!(field,"version"|"profile") => "abi".to_owned(),
+            crate::agibot::NAMESPACE if field=="version" => "abi".to_owned(),
+            crate::agibot::AGILEX_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::AGILEX_CODEC.to_owned(),
+            crate::agibot::BOOSTER_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::BOOSTER_CODEC.to_owned(),
+            crate::agibot::BOSTON_DYNAMICS_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::BOSTON_DYNAMICS_CODEC.to_owned(),
+            crate::agibot::CLEARPATH_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::CLEARPATH_CODEC.to_owned(),
+            crate::agibot::DEEP_ROBOTICS_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::DEEP_ROBOTICS_CODEC.to_owned(),
+            crate::agibot::DOBOT_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::DOBOT_CODEC.to_owned(),
+            crate::agibot::DOOSAN_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::DOOSAN_CODEC.to_owned(),
+            crate::agibot::ELEPHANT_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::ELEPHANT_CODEC.to_owned(),
+            crate::agibot::FANUC_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::FANUC_CODEC.to_owned(),
+            crate::agibot::FLEXIV_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::FLEXIV_CODEC.to_owned(),
+            crate::agibot::FOURIER_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::FOURIER_CODEC.to_owned(),
+            crate::agibot::FRANKA_NAMESPACE if matches!(field,"wire.encode"|"wire.decode"|"rt.compute"|"rt.validate") => crate::agibot::FRANKA_CODEC.to_owned(),
+            crate::agibot::HELLO_ROBOT_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::HELLO_ROBOT_CODEC.to_owned(),
+            crate::agibot::KINOVA_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::KINOVA_CODEC.to_owned(),
+            crate::agibot::KUKA_NAMESPACE if matches!(field,"wire.encode"|"wire.decode") => crate::agibot::KUKA_CODEC.to_owned(),
+            crate::agibot::NAMESPACE if matches!(field,"cdr.encode"|"cdr.decode") => crate::agibot::CODEC.to_owned(),
+            ns if crate::agibot::find_extra_by_namespace(ns).is_some() && matches!(field,"version"|"profile") => "abi".to_owned(),
+            ns if crate::agibot::find_extra_by_namespace(ns).is_some() && matches!(field,"wire.encode"|"wire.decode") => crate::agibot::find_extra_by_namespace(ns).unwrap().codec.to_owned(),
+            ns if crate::agibot::find_extra_by_namespace(ns).is_some() && matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            ns if crate::agibot::find_extra_by_namespace(ns).is_some() && matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::AGILEX_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::BOOSTER_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::BOSTON_DYNAMICS_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::CLEARPATH_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::DEEP_ROBOTICS_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::DOBOT_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::DOOSAN_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::ELEPHANT_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::FANUC_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::FLEXIV_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::FOURIER_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::FRANKA_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::HELLO_ROBOT_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::KINOVA_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::KUKA_NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::NAMESPACE if matches!(field,"feedback.submit"|"command.submit") => "driver.submit".to_owned(),
+            crate::agibot::AGILEX_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::BOOSTER_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::BOSTON_DYNAMICS_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::CLEARPATH_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::DEEP_ROBOTICS_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::DOBOT_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::DOOSAN_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::ELEPHANT_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::FANUC_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::FLEXIV_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::FOURIER_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::FRANKA_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::HELLO_ROBOT_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::KINOVA_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::KUKA_NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
+            crate::agibot::NAMESPACE if matches!(field,"feedback.take"|"command.result") => "driver.result".to_owned(),
             "wasi_snapshot_preview1" => {
                 let key = format!("wasip1.{field}");
                 if !matches!(Permission::from_key(&key), Some(Permission::ClockInterface(_))) {
@@ -91,7 +159,7 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
                 } else if matches!(field, "clock.create" | "clock.read" | "clock.update") {
                     detail.push_str(&format!(". Review a matching local clock and alias, for example 'allow local/clock.ros/ALIAS/{field}'"));
                 } else if matches!(field, "driver.connect" | "driver.submit" | "driver.result" | "driver.disconnect") {
-                    detail.push_str(". Review the declared driver's exact alias and 'allow driver/ALIAS/buffer.read'");
+                    detail.push_str(". Review the declared driver's alias and exact endpoint permission");
                 }
                 result.blocked.push(detail);
             }
@@ -123,7 +191,7 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
                 Some(Permission::LocalOperation { operation, .. } | Permission::Metadata { operation, .. }) => operation == name,
                 #[cfg(feature = "scenario-isolated")]
                 Some(Permission::Communication { operation, .. }) => operation == name,
-                Some(Permission::DriverRead(_)) => name.starts_with("driver."),
+                Some(Permission::DriverRead(_) | Permission::AimdkDriver(..)) => name.starts_with("driver."),
                 _ => false,
             });
             if !granted { result.warnings.push(format!("interface {name:?} can link, but there is no allowed {kind} that grants this operation; calls still require a matching resource")); }
@@ -136,10 +204,30 @@ pub fn assess(inventory: &ImportAssessment, requires: &BTreeSet<String>, rights:
             Permission::HideSelfReport => ("permission.report", true),
             Permission::HideAbi => ("abi", true),
             Permission::SelfReport(_) => ("permission.report", false),
-            Permission::LocalOperation { operation, .. } | Permission::Metadata { operation, .. } => (operation, false),
             #[cfg(feature = "scenario-isolated")]
             Permission::Communication { operation, .. } => (operation, false),
-            Permission::DriverRead(_) => {
+            Permission::LocalOperation { operation, .. }
+            | Permission::Metadata { operation, .. }
+            | Permission::SceneOperation { operation, .. }
+            | Permission::DdsOperation { operation, .. } => (operation, false),
+            Permission::PlatformCodec(spec) => (spec.codec, true),
+            Permission::AgilexCodec => (crate::agibot::AGILEX_CODEC, true),
+            Permission::BoosterCodec => (crate::agibot::BOOSTER_CODEC, true),
+            Permission::BostonDynamicsCodec => (crate::agibot::BOSTON_DYNAMICS_CODEC, true),
+            Permission::ClearpathCodec => (crate::agibot::CLEARPATH_CODEC, true),
+            Permission::DeepRoboticsCodec => (crate::agibot::DEEP_ROBOTICS_CODEC, true),
+            Permission::DobotCodec => (crate::agibot::DOBOT_CODEC, true),
+            Permission::DoosanCodec => (crate::agibot::DOOSAN_CODEC, true),
+            Permission::ElephantCodec => (crate::agibot::ELEPHANT_CODEC, true),
+            Permission::FanucCodec => (crate::agibot::FANUC_CODEC, true),
+            Permission::FlexivCodec => (crate::agibot::FLEXIV_CODEC, true),
+            Permission::FourierCodec => (crate::agibot::FOURIER_CODEC, true),
+            Permission::FrankaCodec => (crate::agibot::FRANKA_CODEC, true),
+            Permission::HelloRobotCodec => (crate::agibot::HELLO_ROBOT_CODEC, true),
+            Permission::KinovaCodec => (crate::agibot::KINOVA_CODEC, true),
+            Permission::KukaCodec => (crate::agibot::KUKA_CODEC, true),
+            Permission::AimdkCodec => (crate::agibot::CODEC, true),
+            Permission::DriverRead(_) | Permission::AimdkDriver(..) => {
                 let matched = ["driver.submit", "driver.connect", "driver.result", "driver.disconnect"].into_iter().find(|op| imported.contains(*op));
                 (matched.unwrap_or("driver.submit"), false)
             }

@@ -104,9 +104,9 @@ fn binding(
     Ok(format!("{:x}", h.finalize()))
 }
 
-fn require_driver_authority(vm: &str, alias: &str, rights: &BTreeMap<String, bool>) -> Result<()> {
+fn require_driver_authority(vm: &str, alias: &str, grant: &str, rights: &BTreeMap<String, bool>) -> Result<()> {
     let allowed_imports = ["capability.open", "driver.connect", "driver.submit", "driver.result", "driver.disconnect"];
-    if rights.get(&format!("driver/{alias}/buffer.read")) != Some(&true)
+    if rights.get(grant) != Some(&true)
         || allowed_imports.iter().any(|name| rights.get(*name) != Some(&true))
         || manifest::reviewed_grants(rights)?.contains_key(alias)
     {
@@ -116,7 +116,7 @@ fn require_driver_authority(vm: &str, alias: &str, rights: &BTreeMap<String, boo
 }
 
 fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
-    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer verify-driver-trust POLICY DRIVER_SHA256\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 | --driver-trust ID=POLICY for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
+    let usage = "usage: wros-deployer inspect-recovery MODULE.wasm\n       wros-deployer verify-driver-trust POLICY DRIVER_SHA256\n       wros-deployer status --state-directory DIRECTORY\n       wros-deployer deploy DEPLOYMENT.xml --policy-root DIRECTORY --runtime EXECUTABLE (--yes | --confirm-manifest ID=SHA256) [--max-risk 0..10] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256] [--elf-verifier EXECUTABLE] [--runtime-elf-signer CERT.pem] [--require-signed] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256] [--confirm-security-warnings] [--cosign EXECUTABLE --scratch-directory DIRECTORY] [--dds-exchange-payload HEX] [--dds-timeout-ms MS] [--audit-output FILE.json]\n       wros-deployer plan|review|verify|authorize|service|run|resume DEPLOYMENT.xml --policy-root DIRECTORY [--risk-report none|0..10 for plan/review/verify/authorize/run/resume] [--accept-recommendations-through-risk --risk-accept-threshold default|0..10 for review/authorize/run] [--cosign EXECUTABLE --scratch-directory DIRECTORY for verify/authorize/service/run/resume] [--allow-unsigned ITEM=SHA256 | --allow-invalid-signature ITEM=SHA256 for verify/authorize/run; ITEM is VM or VM/LIBRARY_NAMESPACE] [--elf-verifier EXECUTABLE for verify/run with drivers] [--allow-unsigned-elf ID=SHA256 | --allow-invalid-elf-signature ID=SHA256 | --driver-trust ID=POLICY for verify/run] [--driver-root DIRECTORY for run with drivers] [--runtime EXECUTABLE optionally for plan/review/verify build checks] [--runtime EXECUTABLE (--cgroup-parent DIRECTORY | --supervisor-cgroup DIRECTORY) for authorize/service/run/resume] [--state-directory DIRECTORY required for authorize/service/resume and managed run]";
     let mut args = std::env::args().skip(1);
     let requested_action = args.next().ok_or(usage)?;
     if requested_action == "scenario-driver-lease-probe" {
@@ -134,6 +134,9 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
     let simulation = requested_action == "scenario-run" || scenario_preview;
     if simulation && !cfg!(feature = "scenario-isolated") { return Err("simulation entry is absent from this deployer build".into()); }
     let action = if scenario_preview { "verify".to_string() } else if simulation { "run".to_string() } else { requested_action };
+    if action == "deploy" {
+        return wros_deployer::one_click::cli_deploy(args);
+    }
     if action == "verify-driver-trust" {
         let policy = args.next().ok_or("expected a protected driver trust policy and driver SHA-256")?;
         let digest = args.next().ok_or("expected a protected driver trust policy and driver SHA-256")?;
@@ -236,6 +239,8 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                 "--receipt-policy-digest" if receipt_policy.is_none() => receipt_policy = Some(value),
                 _ => return Err("duplicate receipt option".into()),
             }
+        } else if wros_deployer::dds_link::legacy_cli_flag_request(&key) {
+            return Err(wros_deployer::dds_link::LEGACY_ROS_BYPASS_REFUSED.into());
         } else if action != "service" && (key == "--risk-report" || key.starts_with("--risk-report=")) {
             if risk_report.is_some() {
                 return Err("duplicate --risk-report option".into());
@@ -394,7 +399,8 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
     let mut documents = Bundle::new(&bundle);
     let graph = documents.expand(std::path::Path::new(manifest_name), Kind::Deployment)?;
     let plan = deployment(&graph.xml)?;
-    if simulation && (plan.processes.len() != 1 || plan.supervisor.is_some() ||
+    if simulation && (plan.processes.len() != 1 || plan.supervisor.is_some() || !plan.dds_links.is_empty() ||
+        plan.drivers.iter().filter_map(|driver| driver.attachment.as_ref()).any(|attachment| attachment.aimdk.is_some()) ||
         (!rig_simulation && !plan.drivers.is_empty()) ||
         plan.processes.iter().any(|vm| vm.libraries.ordered.len() > 7 || (!rig_simulation && (!vm.libraries.ordered.is_empty() || vm.recommendations.is_some())) || vm.boot_start || vm.crash_restart ||
             vm.module_id.is_none() || vm.engine != if crash_simulation { manifest::Engine::Aot } else { manifest::Engine::Interpreter })) {
@@ -545,14 +551,17 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             let driver_root = options.get("--driver-root").ok_or("run requires --driver-root for native drivers")?;
             let attachment = driver.attachment.as_ref().ok_or("run needs an explicit driver attachment")?;
             let vm = attachment.vm.clone();
-            println!("INFO Driver {:?} for VM {:?}, alias {:?}, sandbox {:?}, UID/GID {:?}, memory {} bytes, tasks {}, CPU {} per 100000, request deadline budget {}ms, private network and read-only filesystem, buffer.read.",
+            println!("INFO Driver {:?} for VM {:?}, alias {:?}, sandbox {:?}, UID/GID {:?}, memory {} bytes, tasks {}, CPU {} per 100000, request deadline budget {}ms, private network and read-only filesystem, operation {}.",
                      driver.id, vm, attachment.alias, attachment.sandbox, attachment.identity,
-                     attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_millis);
+                     attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_millis, attachment.aimdk.map_or("buffer.read",|r|r.key));
             let exception = elf_exceptions.get(&driver.id).map(|(_, kind)| *kind);
             let trusted_unsigned = trust.is_some();
             let admitted = verification::NativeAdmission::prepare(elf, root, &bundle, policies, driver, exception, trust)
                 .map_err(|error| format!("ELF driver {:?}: {error}", driver.id))?;
             println!("INFO Driver {:?} preflight {:?} for SHA256 {}", driver.id, admitted.verdict(), driver.digest);
+            if attachment.aimdk.is_some_and(|r| r.operation!="agibot.read") && admitted.verdict()!=Signature::Verified {
+                return Err("this platform endpoint requires a verified driver".into());
+            }
             if trusted_unsigned {
                 println!("INFO Unsigned driver {:?} has a verified independent source and two-person trust attestation", driver.id);
             } else if admitted.verdict() != Signature::Verified {
@@ -615,9 +624,14 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             }
         };
         #[cfg(feature = "scenario-isolated")]
-        if rights.keys().any(|key| matches!(manifest::Permission::from_key(key), Some(manifest::Permission::Communication { .. }))) {
-            if (executing || authorizing || scenario_preview) && (!rig_simulation || scenario_options.get("--scenario-dds").map(String::as_str) != Some("true")) {
-                return Err("native communication grants require the isolated DDS scenario entry".into());
+        {
+            if executing || authorizing || scenario_preview {
+                let isolated_dds = rig_simulation && scenario_options.get("--scenario-dds").map(String::as_str) == Some("true");
+                manifest::validate_communication_scope(&rights, isolated_dds)?;
+            }
+            if simulation && rights.keys().any(|key| matches!(manifest::Permission::from_key(key),
+                Some(manifest::Permission::SceneOperation { .. } | manifest::Permission::DdsOperation { .. }))) {
+                return Err("external scene and DDS grants are outside the isolated simulation profile".into());
             }
             if rig_simulation {
                 scenario_authorization::validate_communication(scenario_options.get("--scenario-case").ok_or("missing simulation case")?, &rights)?;
@@ -709,6 +723,7 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             policy
         };
         review::show_rights(if action == "resume" { "durable approval" } else { "recommendations" }, &vm.id, &rights, risk_report);
+        manifest::validate_dds_grants_against_links(&vm.id, &rights, &plan.dds_links)?;
         let assessment = runtime_check.assess(&imports, &vm.libraries.requires, &rights)?;
         if rights.is_empty() && action != "resume" {
             println!("INFO VM {:?} has no recommended decisions (recommendations file {:?}). Bound abi and permission.report need no manual exposure. For each hidden interface use its exact edit command.", vm.id, vm.recommendations);
@@ -739,6 +754,9 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
         if interactive {
             rights = review::approve(&vm.id, rights, risk_report, accept_threshold,
                 |pending| runtime_check.assess(&imports, &vm.libraries.requires, pending))?;
+            manifest::validate_dds_grants_against_links(&vm.id, &rights, &plan.dds_links)?;
+            #[cfg(feature = "scenario-isolated")]
+            if executing || authorizing { manifest::validate_communication_scope(&rights, false)?; }
             for driver in &plan.drivers {
                 if let Some(a) = driver.attachment.as_ref().filter(|a| a.vm == vm.id) {
                     review::approve_payload(&driver.id, &vm.id, a.request_bytes, a.response_bytes, accept_threshold)?;
@@ -754,8 +772,8 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
         }
         let drivers = native_launches.remove(&vm.id).unwrap_or_default();
         for provider in &drivers {
-            let alias = &provider.artifact.attachment.as_ref().unwrap().alias;
-            require_driver_authority(&vm.id, alias, &rights)?;
+            let attachment = provider.artifact.attachment.as_ref().unwrap();
+            require_driver_authority(&vm.id, &attachment.alias, &attachment.grant(), &rights)?;
         }
         approved.insert(
             vm.id.clone(),
@@ -778,6 +796,8 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             module
         };
         let mut argv = vec![
+            "--log-color".into(),
+            "disable".into(),
             "--wasm-set-main-module-name".into(),
             vm.id.clone(),
             vm.engine.argument().into(),
@@ -785,6 +805,8 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             if crash_simulation { "limited" } else { "none" }.into(),
             "--debug-dump-force".into(),
             "none".into(),
+            "--enable-warning".into(),
+            "wros_deployer_managed".into(),
             "--runtime-memtag-mode".into(),
             "sync".into(),
             "--runtime-memtag-action".into(),
@@ -803,18 +825,66 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
             println!("INFO VM {:?} has no reviewed interface or resource permissions.", vm.id);
         }
         for (alias, grant) in manifest::reviewed_grants(&rights)? {
+            if grant.binding == "dds-link" {
+                continue;
+            }
             argv.extend(["--ros-scene-grant".into(), vm.id.clone(), alias.into(), grant.kind.into(),
                          grant.target.into(), grant.binding.into(), grant.operations.join(",")]);
         }
         // Plan the static routes even before the supervisor creates one-use channels.
         let routes = plan.drivers.iter().filter_map(|d| d.attachment.as_ref().map(|a| (d, a)))
-            .filter(|(_, a)| a.vm == vm.id && rights.get(&format!("driver/{}/buffer.read", a.alias)) == Some(&true))
+            .filter(|(_, a)| a.vm == vm.id && rights.get(&a.grant()) == Some(&true))
             .collect::<Vec<_>>();
+        use wros_deployer::agibot as platform;
+        for (namespace, codec, version) in [
+            (platform::NAMESPACE,platform::CODEC,&vm.aimdk_version),
+            (platform::AGILEX_NAMESPACE,platform::AGILEX_CODEC,&vm.agilex_version),
+            (platform::BOOSTER_NAMESPACE,platform::BOOSTER_CODEC,&vm.booster_version),
+            (platform::BOSTON_DYNAMICS_NAMESPACE,platform::BOSTON_DYNAMICS_CODEC,&vm.boston_dynamics_version),
+            (platform::CLEARPATH_NAMESPACE,platform::CLEARPATH_CODEC,&vm.clearpath_version),
+            (platform::DEEP_ROBOTICS_NAMESPACE,platform::DEEP_ROBOTICS_CODEC,&vm.deep_robotics_version),
+            (platform::DOBOT_NAMESPACE,platform::DOBOT_CODEC,&vm.dobot_version),
+            (platform::DOOSAN_NAMESPACE,platform::DOOSAN_CODEC,&vm.doosan_version),
+            (platform::ELEPHANT_NAMESPACE,platform::ELEPHANT_CODEC,&vm.elephant_version),
+            (platform::FANUC_NAMESPACE,platform::FANUC_CODEC,&vm.fanuc_version),
+            (platform::FLEXIV_NAMESPACE,platform::FLEXIV_CODEC,&vm.flexiv_version),
+            (platform::FOURIER_NAMESPACE,platform::FOURIER_CODEC,&vm.fourier_version),
+            (platform::FRANKA_NAMESPACE,platform::FRANKA_CODEC,&vm.franka_version),
+            (platform::HELLO_ROBOT_NAMESPACE,platform::HELLO_ROBOT_CODEC,&vm.hello_robot_version),
+            (platform::KINOVA_NAMESPACE,platform::KINOVA_CODEC,&vm.kinova_version),
+            (platform::KUKA_NAMESPACE,platform::KUKA_CODEC,&vm.kuka_version)] {
+            if let Some(version)=version {
+                argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension.version".into(),namespace.into(),version.clone()]);
+            }
+            if rights.get(codec)==Some(&true) || routes.iter().any(|(_,a)|a.aimdk.is_some_and(|r|r.namespace()==namespace)) {
+                argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension".into(),namespace.into(),"enable".into()]);
+                if rights.get(codec)!=Some(&true) {
+                    argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension.codec".into(),namespace.into(),"deny".into()]);
+                }
+            }
+        }
+        for spec in platform::EXTRA_PLATFORMS {
+            if let Some(version) = vm.extra_platform_versions.get(spec.id) {
+                argv.extend(["--ros-scene".into(), vm.id.clone(), "platform_extension.version".into(), spec.namespace.into(), version.clone()]);
+            }
+            if rights.get(spec.codec) == Some(&true) || routes.iter().any(|(_, a)| a.aimdk.is_some_and(|r| r.namespace() == spec.namespace)) {
+                argv.extend(["--ros-scene".into(), vm.id.clone(), "platform_extension".into(), spec.namespace.into(), "enable".into()]);
+                if rights.get(spec.codec) != Some(&true) {
+                    argv.extend(["--ros-scene".into(), vm.id.clone(), "platform_extension.codec".into(), spec.namespace.into(), "deny".into()]);
+                }
+            }
+        }
         if !routes.is_empty() {
             argv.extend(["--ros-scene-driver-budget".into(), vm.id.clone(), routes.len().to_string(), vm.driver_budget_bytes.to_string()]);
             for (driver, route) in routes {
                 argv.extend(["--ros-scene-grant".into(), vm.id.clone(), route.alias.clone(), "driver".into(),
                     driver.hardware_id.clone(), "registered-driver".into(), native::IMPORTS.join(",")]);
+                if let Some(endpoint)=route.aimdk {
+                    if !endpoint.selected_in(vm) {
+                        return Err(format!("platform endpoint {} and the VM release disagree",endpoint.key));
+                    }
+                    argv.extend(["--ros-scene".into(),vm.id.clone(),"platform_extension.bind".into(),endpoint.namespace().into(),route.alias.clone()]);
+                }
             }
         }
         let mut clock_policy = false;
@@ -873,9 +943,33 @@ fn run(receipt_out: &mut Option<receipt::Receipt>) -> Result<()> {
                 Permission::Communication { kind, alias, operation } => {
                     println!("INFO VM {:?} communication {} resource {:?} operation {}: {}", vm.id, kind, alias, operation, decision);
                 }
+                Permission::SceneOperation { kind, alias, target, binding, operation } => {
+                    println!("INFO VM {:?} scene {} resource {:?} ({}, {}) operation {}: {}", vm.id, kind, alias, target, binding, operation, decision);
+                }
+                Permission::DdsOperation { link, kind, alias, target, wire_type, operation } => {
+                    println!("INFO VM {:?} DDS link {:?} {} {:?} ({}, {}) operation {}: {}", vm.id, link, kind, alias, target, wire_type, operation, decision);
+                }
                 Permission::DriverRead(alias) => {
                     println!("INFO VM {:?} native driver {:?} buffer.read: {}", vm.id, alias, decision);
                 }
+                Permission::BoosterCodec => println!("INFO VM {:?} Booster local wire conversion: {}",vm.id,decision),
+                Permission::BostonDynamicsCodec => println!("INFO VM {:?} BostonDynamics local wire conversion: {}",vm.id,decision),
+                Permission::ClearpathCodec => println!("INFO VM {:?} Clearpath local wire conversion: {}",vm.id,decision),
+                Permission::DeepRoboticsCodec => println!("INFO VM {:?} DeepRobotics local wire conversion: {}",vm.id,decision),
+                Permission::DobotCodec => println!("INFO VM {:?} Dobot local wire conversion: {}",vm.id,decision),
+                Permission::DoosanCodec => println!("INFO VM {:?} Doosan local wire conversion: {}",vm.id,decision),
+                Permission::ElephantCodec => println!("INFO VM {:?} Elephant local wire conversion: {}",vm.id,decision),
+                Permission::FanucCodec => println!("INFO VM {:?} Fanuc local wire conversion: {}",vm.id,decision),
+                Permission::FlexivCodec => println!("INFO VM {:?} Flexiv local wire conversion: {}",vm.id,decision),
+                Permission::FourierCodec => println!("INFO VM {:?} Fourier local wire conversion: {}",vm.id,decision),
+                Permission::FrankaCodec => println!("INFO VM {:?} Franka local wire conversion: {}",vm.id,decision),
+                Permission::HelloRobotCodec => println!("INFO VM {:?} HelloRobot local wire conversion: {}",vm.id,decision),
+                Permission::KinovaCodec => println!("INFO VM {:?} Kinova local wire conversion: {}",vm.id,decision),
+                Permission::KukaCodec => println!("INFO VM {:?} Kuka local wire conversion: {}",vm.id,decision),
+                Permission::PlatformCodec(spec) => println!("INFO VM {:?} {} local wire conversion: {}",vm.id,spec.id,decision),
+                Permission::AgilexCodec => println!("INFO VM {:?} AgileX local wire conversion: {}",vm.id,decision),
+                Permission::AimdkCodec => println!("INFO VM {:?} AgiBot local CDR conversion: {}",vm.id,decision),
+                Permission::AimdkDriver(alias, route) => println!("INFO VM {:?} platform driver {:?} endpoint {}: {}",vm.id,alias,route,decision),
             }
         }
         if verifier.is_none() {
@@ -1113,15 +1207,19 @@ mod simulation_result_tests {
         let mut rights = ["capability.open", "driver.connect", "driver.submit", "driver.result", "driver.disconnect",
             "driver/sensor/buffer.read", "communication/context/sros-context/context.open"]
             .into_iter().map(|key| (key.to_owned(), true)).collect();
-        assert!(require_driver_authority("app", "sensor", &rights).is_ok());
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_ok());
+        let platform_grant = wros_deployer::agibot::Route::find("1.1.0:read:/aima/hal/imu/chest/state").unwrap().grant("sensor");
+        assert!(require_driver_authority("app", "sensor", &platform_grant, &rights).is_err());
+        rights.insert(platform_grant.clone(), true);
+        assert!(require_driver_authority("app", "sensor", &platform_grant, &rights).is_ok());
         rights.insert("driver/sensor/buffer.read".into(), false);
-        assert!(require_driver_authority("app", "sensor", &rights).is_err());
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_err());
         rights.insert("driver/sensor/buffer.read".into(), true);
         rights.insert("driver.connect".into(), false);
-        assert!(require_driver_authority("app", "sensor", &rights).is_err());
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_err());
         rights.insert("driver.connect".into(), true);
         rights.insert("communication/context/sensor/context.open".into(), true);
-        assert!(require_driver_authority("app", "sensor", &rights).is_err());
+        assert!(require_driver_authority("app", "sensor", "driver/sensor/buffer.read", &rights).is_err());
     }
 }
 

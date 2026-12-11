@@ -6,6 +6,9 @@ use crate::verification::{self, NativeAdmission};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,6 +18,7 @@ pub struct Launch {
     pub artifact: DriverArtifact,
     pub admission: NativeAdmission,
     sandbox: PathBuf,
+    aimdk_peer_dir: Option<File>,
 }
 impl Launch {
     pub fn new(artifact: DriverArtifact, admission: NativeAdmission, root: &Path, bundle: &Path) -> Result<Self> {
@@ -29,7 +33,11 @@ impl Launch {
         if fs::read_dir(proc).map_err(|e| e.to_string())?.next().is_some() {
             return Err("driver sandbox needs an empty proc mountpoint".into());
         }
-        Ok(Self { artifact, admission, sandbox })
+        let aimdk_peer_dir=if attachment.aimdk_peer_uid.is_some() {
+            let directory=verification::protected(&root.join(if let Some(p)=attachment.aimdk.and_then(|r|r.extra_platform()) {p.peer_dir} else if attachment.aimdk.is_some_and(|r|r.is_kuka()) {"kuka-peers"} else if attachment.aimdk.is_some_and(|r|r.is_kinova()) {"kinova-peers"} else if attachment.aimdk.is_some_and(|r|r.is_hello_robot()) {"hello-robot-peers"} else if attachment.aimdk.is_some_and(|r|r.is_franka()) {"franka-peers"} else if attachment.aimdk.is_some_and(|r|r.is_fourier()) {"fourier-peers"} else if attachment.aimdk.is_some_and(|r|r.is_flexiv()) {"flexiv-peers"} else if attachment.aimdk.is_some_and(|r|r.is_fanuc()) {"fanuc-peers"} else if attachment.aimdk.is_some_and(|r|r.is_elephant()) {"elephant-peers"} else if attachment.aimdk.is_some_and(|r|r.is_doosan()) {"doosan-peers"} else if attachment.aimdk.is_some_and(|r|r.is_dobot()) {"dobot-peers"} else if attachment.aimdk.is_some_and(|r|r.is_deep_robotics()) {"deep-robotics-peers"} else if attachment.aimdk.is_some_and(|r|r.is_clearpath()) {"clearpath-peers"} else if attachment.aimdk.is_some_and(|r|r.is_boston_dynamics()) {"boston-dynamics-peers"} else if attachment.aimdk.is_some_and(|r|r.is_booster()) {"booster-peers"} else if attachment.aimdk.is_some_and(|r|r.is_agilex()) {"agilex-peers"} else {"aimdk-peers"}),bundle,true)?;
+            Some(File::open(directory).map_err(|e|e.to_string())?)
+        } else {None};
+        Ok(Self { artifact, admission, sandbox, aimdk_peer_dir })
     }
 }
 
@@ -74,7 +82,7 @@ impl Bootstrap {
             self.limits.request_ns.to_string(), self.limits.session_until_ns.to_string(),
             inherited[1].to_string(), inherited[2].to_string(),
         ]);
-        args.extend(["--ros-scene-driver-schema", vm, alias, "buffer.read", "64", "64", "8"]
+        args.extend(["--ros-scene-driver-schema", vm, alias, config.operation(), "64", "64", "8"]
             .into_iter().map(str::to_owned));
         (args, inherited)
     }
@@ -116,8 +124,29 @@ pub(crate) fn start(launch: &Launch, enrollment: File) -> Result<((Child, File),
     let sandbox = CString::new(launch.sandbox.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let proc_target = CString::new(launch.sandbox.join("proc").as_os_str().as_bytes())
         .map_err(|e| e.to_string())?;
-    let args = [launch.artifact.id.clone(), fd.to_string(), parent.to_string(),
-                uid.to_string(), gid.to_string(), "read-only".into()]
+    let mut arguments = vec![launch.artifact.id.clone(), fd.to_string(), parent.to_string(),
+                uid.to_string(), gid.to_string(), config.aimdk.map_or("read-only",|r|r.key).into()];
+    let mut robot_peer=None;
+    if let (Some(directory),Some(uid))=(&launch.aimdk_peer_dir,config.aimdk_peer_uid) {
+        // Operator-owned directory and digest-only leaf. The sandbox receives one
+        // connected descriptor. Its socket/connect/bind filters remain in force.
+        let path=format!("/proc/self/fd/{}/{}",directory.as_raw_fd(),hex(&config.socket_contract));
+        let stream=UnixStream::connect(path).map_err(|e|format!("platform peer: {e}"))?;
+        let mut ucred=libc::ucred {pid:0,uid:0,gid:0};
+        let mut size=std::mem::size_of_val(&ucred) as libc::socklen_t;
+        let ok=unsafe { libc::getsockopt(stream.as_raw_fd(),libc::SOL_SOCKET,libc::SO_PEERCRED,
+                                      (&mut ucred as *mut libc::ucred).cast(),&mut size)==0 };
+        if !ok || size as usize!=std::mem::size_of_val(&ucred) || ucred.uid!=uid || ucred.pid<=0 {
+            return Err("unapproved platform peer credentials".into());
+        }
+        let ns=|pid:&str|fs::metadata(format!("/proc/{pid}/ns/time")).map(|m|(m.dev(),m.ino())).map_err(|e|e.to_string());
+        if ns("self")?!=ns(&ucred.pid.to_string())? { return Err("platform peer clock namespace differs".into()); }
+        let descriptor=retained(File::from(OwnedFd::from(stream)))?;
+        arguments.push(config.aimdk_frame_bytes.to_string());
+        arguments.push(descriptor.as_raw_fd().to_string());
+        robot_peer=Some(descriptor);
+    } else if config.aimdk_frame_bytes!=0 {arguments.push(config.aimdk_frame_bytes.to_string());}
+    let args = arguments
         .into_iter().map(CString::new).collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut command = Command::new("/");
@@ -152,8 +181,9 @@ pub(crate) fn start(launch: &Launch, enrollment: File) -> Result<((Child, File),
             if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
                 return Err(fail());
             }
-            let argv = [args[0].as_ptr(), args[1].as_ptr(), args[2].as_ptr(), args[3].as_ptr(),
-                        args[4].as_ptr(), args[5].as_ptr(), std::ptr::null()];
+            if robot_peer.as_ref().is_some_and(|p|libc::fcntl(p.as_raw_fd(),libc::F_SETFD,0)!=0){return Err(fail());}
+            let mut argv=[std::ptr::null();9];
+            for (slot,arg) in argv.iter_mut().zip(&args){*slot=arg.as_ptr();}
             let envp = [std::ptr::null::<libc::c_char>()];
             libc::syscall(libc::SYS_execveat, image, c"".as_ptr(), argv.as_ptr(),
                           envp.as_ptr(), libc::AT_EMPTY_PATH);

@@ -150,7 +150,8 @@ pub fn link(main: &File, graph: &Libraries, libraries: &[crate::verification::Fr
             if host_namespace(namespace) {
                 if !main { return Err(format!("Wasm library host import {namespace:?}.{field:?} is denied")); }
                 // Existing per-main review covers the host interfaces it can actually configure.
-                if !matches!(namespace, "wasi_snapshot_preview1" | "wasi_unstable" | "uwvm_ros_v2" | "uwvm_ros1_v1" | "uwvm_ros2_v1")
+                let supported_platform = crate::agibot::find_extra_by_namespace(namespace).is_some();
+                if (!supported_platform && !matches!(namespace, "wasi_snapshot_preview1" | "wasi_unstable" | "uwvm_ros_v2" | "uwvm_ros1_v1" | "uwvm_ros2_v1" | crate::agibot::NAMESPACE | crate::agibot::AGILEX_NAMESPACE | crate::agibot::BOOSTER_NAMESPACE | crate::agibot::BOSTON_DYNAMICS_NAMESPACE | crate::agibot::CLEARPATH_NAMESPACE | crate::agibot::DEEP_ROBOTICS_NAMESPACE | crate::agibot::DOBOT_NAMESPACE | crate::agibot::DOOSAN_NAMESPACE | crate::agibot::ELEPHANT_NAMESPACE | crate::agibot::FANUC_NAMESPACE | crate::agibot::FLEXIV_NAMESPACE | crate::agibot::FOURIER_NAMESPACE | crate::agibot::FRANKA_NAMESPACE | crate::agibot::HELLO_ROBOT_NAMESPACE | crate::agibot::KINOVA_NAMESPACE | crate::agibot::KUKA_NAMESPACE))
                     || !matches!(entity, EntityType::Func(_)) {
                     return Err(format!("unsupported host import {namespace:?}.{field:?} in Wasm library graph"));
                 }
