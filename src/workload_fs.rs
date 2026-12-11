@@ -154,11 +154,54 @@ pub(crate) struct Root {
     directories: Vec<CString>,
 }
 
+#[cfg(test)]
+mod detached_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn protected_detached_evidence_is_mounted_for_the_named_vm() {
+        let dir = std::env::temp_dir().join(format!("wros-detached-mount-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = dir.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let trust = dir.join("root.pem");
+        let attachment = dir.join("signature.wsea");
+        let policy = dir.join("policy");
+        fs::write(&trust, b"root").unwrap();
+        fs::write(&attachment, b"evidence").unwrap();
+        fs::set_permissions(&trust, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&attachment, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(&policy, format!("trust_root={}\nstate_dir={}\nmodule_detached=app|{}|{}\n",
+            trust.display(), state.display(), "a".repeat(64), attachment.display())).unwrap();
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o444)).unwrap();
+        let identity = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let argv = vec!["--secure".into(), "named-module".into(), "/tmp/image.wasm".into(),
+            policy.display().to_string(), "app".into()];
+        let root = Root::prepare(&Libraries(BTreeMap::new()), &argv, identity).unwrap();
+        assert!(root.mounts.iter().any(|mount| mount.target == staged(&attachment).unwrap() && mount.flags == DATA));
+        drop(root);
+        fs::set_permissions(&attachment, fs::Permissions::from_mode(0)).unwrap();
+        assert!(Root::prepare(&Libraries(BTreeMap::new()), &argv, identity).is_err());
+        fs::set_permissions(&attachment, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut unnamed = argv.clone();
+        unnamed[1] = "module".into();
+        assert!(Root::prepare(&Libraries(BTreeMap::new()), &unnamed, identity).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 impl Root {
     pub(crate) fn prepare(libraries: &Libraries, argv: &[String], identity: (u32, u32)) -> Result<Self> {
         let mut mounts = libraries.0.clone();
-        for args in argv.windows(4).filter(|args| args[0] == "--secure" && matches!(args[1].as_str(), "module" | "named-module")) {
+        for (index, args) in argv.windows(4).enumerate().filter(|(_, args)| args[0] == "--secure" && matches!(args[1].as_str(), "module" | "named-module")) {
             let policy = protected_path(Path::new(&args[3]), false)?;
+            let expected_id = if args[1] == "named-module" {
+                Some(argv.get(index + 4).ok_or("missing secure module identity")?.as_str())
+            } else { None };
+            let detached = crate::verification::detached_policy_paths(&policy, expected_id)?;
             let body = crate::manifest::xml_contents(File::open(&policy).map_err(|e| e.to_string())?)?;
             let field = |prefix: &str| -> Result<PathBuf> {
                 let mut values = body.lines().filter_map(|s| s.strip_prefix(prefix));
@@ -186,10 +229,18 @@ impl Root {
                     return Err("invalid shared or special file in the VM rollback directory".into());
                 }
             }
-            for (path, file, flags) in [
+            let mut inputs = vec![
                 (&policy, pin(&policy)?, DATA), (&trust, pin(&trust)?, DATA),
                 (&state, file, libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC),
-            ] {
+            ];
+            for path in &detached {
+                let file = pin(path)?;
+                let info = file.metadata().map_err(|e| e.to_string())?;
+                let read = if info.uid() == identity.0 { 0o400 } else if info.gid() == identity.1 { 0o040 } else { 0o004 };
+                if info.mode() & read == 0 { return Err("detached evidence is not readable by the VM identity".into()); }
+                inputs.push((path, file, DATA));
+            }
+            for (path, file, flags) in inputs {
                 if let Some(mount) = mounts.get(path) {
                     if mount.flags == flags && !libraries.0.contains_key(path) {
                         continue;
