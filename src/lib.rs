@@ -34,6 +34,8 @@ mod scenario_profile;
 #[cfg(feature = "scenario-isolated")]
 mod scenario_scene;
 #[cfg(feature = "scenario-isolated")]
+mod scenario_session;
+#[cfg(feature = "scenario-isolated")]
 mod scenario_worker;
 pub mod verdict;
 pub mod verification;

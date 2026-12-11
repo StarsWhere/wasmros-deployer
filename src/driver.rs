@@ -51,6 +51,9 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|n| format!("{n:02x}")).collect()
 }
 impl Bootstrap {
+    #[cfg(feature = "scenario-isolated")]
+    pub(crate) fn session(&self) -> [u8; 16] { self.binding.session }
+
     pub(crate) fn vm_arguments(&self, launch: &Launch, vm: &str) -> (Vec<String>, [i32; 3]) {
         let config = launch.artifact.attachment.as_ref().unwrap();
         let alias = config.alias.as_str();
@@ -76,9 +79,15 @@ impl Bootstrap {
         (args, inherited)
     }
 
-    pub(crate) fn deliver(self, child: &Child, identity: (u32, u32)) -> Result<()> {
+    pub(crate) fn deliver(self, child: &Child, identity: (u32, u32), confirmed: bool) -> Result<()> {
         let vm = Peer::pin(Credentials { pid: child.id(), uid: identity.0, gid: identity.1 })?;
         let record = self.server.bootstrap(self.binding, self.limits, &self.provider, &vm)?;
+        #[cfg(feature = "scenario-isolated")]
+        if confirmed {
+            return attachment::deliver_confirmed(&self.courier, self.server, record, &self.provider, &vm, Duration::from_secs(2));
+        }
+        #[cfg(not(feature = "scenario-isolated"))]
+        if confirmed { return Err("confirmed simulation bootstrap is unavailable".into()); }
         attachment::deliver(&self.courier, self.server, record, &self.provider, &vm, Duration::from_secs(2))
     }
 }
