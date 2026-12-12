@@ -147,6 +147,8 @@ impl SimulationDriverObservation {
 struct RunningDriver {
     child: Option<Child>,
     pidfd: Option<File>,
+    clients: std::collections::BTreeSet<String>,
+    hardware: Option<File>,
     #[cfg(feature = "scenario-isolated")]
     session: [u8; 16],
     #[cfg(feature = "scenario-isolated")]
@@ -179,6 +181,7 @@ struct Session<'a> {
     journal: Option<&'a mut crate::state::Journal>,
     transaction: &'a mut crate::state::deployment::Transaction,
     driver_groups: Vec<std::ops::Range<usize>>,
+    pending: std::collections::BTreeMap<String, Vec<(usize, usize, crate::driver::Bootstrap)>>,
     roots: Vec<std::sync::Arc<crate::workload_fs::Root>>,
     receipt: Option<&'a mut crate::receipt::Receipt>,
     guest_template: Option<Vec<u8>>,
@@ -664,18 +667,39 @@ impl Session<'_> {
             inherited.extend(scene_fds);
             Some(setup)
         } else { None };
-        for (driver, group) in launch.drivers.iter().zip(self.driver_groups[index].clone()) {
+        if let Some(readers) = self.pending.remove(&launch.process.id) {
+            for (owner, route, bootstrap) in readers {
+                let driver = &self.launches[owner].drivers[route];
+                self.transaction.check_driver(&driver.artifact, &launch.process.id)?;
+                let (args, fds) = bootstrap.vm_arguments(driver, &launch.process.id);
+                arguments.extend(args);
+                inherited.extend(fds);
+                bootstraps.push((&driver.artifact, bootstrap));
+            }
+        }
+        for (route, (driver, group)) in launch.drivers.iter().zip(self.driver_groups[index].clone()).enumerate() {
             self.check_start()?;
+            let attachment = driver.artifact.attachment.as_ref().ok_or("missing driver attachment")?;
+            if !attachment.serves(&launch.process.id) {
+                return Err("driver client not approved".into());
+            }
+            for client in attachment.clients() {
+                if !self.launches[index..].iter().any(|l| l.process.id == client) {
+                    return Err("shared driver requires all approved clients at launch".into());
+                }
+                self.transaction.check_driver(&driver.artifact, client)?;
+            }
             let group = &self.hierarchy.children[group];
             group.drain(STOP_SETTLE)?;
             #[cfg(feature = "scenario-isolated")]
             let lease = if self.simulation { Some(crate::scenario_driver_leases::Lease::acquire(&driver.artifact.hardware_id, group.events_file()?)?) } else { None };
-            self.transaction.check_driver(&driver.artifact.id, &launch.process.id)?;
+            let hardware = crate::ownership::claim_driver(&driver.artifact.hardware_id)?;
             let ((provider, provider_pidfd), bootstrap) = crate::driver::start(driver, group.enrollment()?)?;
             let provider_id = provider.id();
             // Take ownership before any subsequent provider, VM or bootstrap can fail.
             self.slots[index].drivers.push(RunningDriver {
                 child: Some(provider), pidfd: Some(provider_pidfd), ended: None,
+                clients: attachment.clients().map(str::to_owned).collect(), hardware: Some(hardware),
                 output: DiagnosticBudget::default(),
                 #[cfg(feature = "scenario-isolated")]
                 session: bootstrap.session(),
@@ -690,7 +714,10 @@ impl Session<'_> {
             self.events.send(format!("INFO VM {:?} extra driver CLI {:?}", launch.process.id, route_args));
             arguments.extend(route_args);
             inherited.extend(route_fds);
-            bootstraps.push(bootstrap);
+            for client in attachment.clients().filter(|&id| id != launch.process.id) {
+                self.pending.entry(client.to_owned()).or_default().push((index, route, bootstrap.additional_reader()?));
+            }
+            bootstraps.push((&driver.artifact, bootstrap));
         }
         self.check_start()?;
         let (guest_observer, guest_writer) = if index == 0 && !launch.process.crash_restart {
@@ -721,11 +748,11 @@ impl Session<'_> {
         self.slots[index].guest_observation = guest_observer;
         #[cfg(feature = "scenario-isolated")]
         { self.slots[index].diagnostic = diagnostic; self.slots[index].crash_seen = false; }
-        for (driver, bootstrap) in launch.drivers.iter().zip(bootstraps) {
+        for (driver, bootstrap) in bootstraps {
             self.check_start()?;
-            self.transaction.check_driver(&driver.artifact.id, &launch.process.id)?;
+            self.transaction.check_driver(driver, &launch.process.id)?;
             bootstrap.deliver(self.slots[index].child.as_ref().unwrap(), launch.process.identity.unwrap(), self.simulation)?;
-            self.events.send(format!("INFO Driver {:?} bootstrap delivered for authenticated TLS", driver.artifact.id));
+            self.events.send(format!("INFO Driver {:?} bootstrap delivered for authenticated TLS to VM {:?}", driver.id, launch.process.id));
         }
         #[cfg(feature = "scenario-isolated")]
         if let Some(scene) = &mut self.scene { scene.runtime_started(child_id)?; }
@@ -781,6 +808,36 @@ impl Session<'_> {
             });
         }
         Ok(observations)
+    }
+
+    fn release_drivers(&mut self, vm: &str, success: bool) -> Result<()> {
+        let deadline = Instant::now() + DRIVER_CLOSE_GRACE;
+        for (owner, slot) in self.slots.iter_mut().enumerate() {
+            for ((driver, provider), group) in slot.drivers.iter_mut()
+                .zip(&self.launches[owner].drivers).zip(self.driver_groups[owner].clone()) {
+                if !driver.clients.remove(vm) { continue; }
+                let id = &provider.artifact.id;
+                self.events.send(format!("INFO Driver {id:?} detached VM {vm:?}, remaining clients {}", driver.clients.len()));
+                if !driver.clients.is_empty() { continue; }
+                if success {
+                    // RELEASE can precede the provider's final diagnostics.
+                    finish_driver(driver, id, slot.generation, self.events, deadline)?;
+                }
+                self.hierarchy.children[group].drain(Duration::from_secs(2))?;
+                #[cfg(feature = "scenario-isolated")]
+                if let Some(mut lease) = driver.lease.take() { lease.drained()?; }
+                if let Some(mut child) = driver.child.take() {
+                    child.wait().map_err(|e| e.to_string())?;
+                    output(&mut child, "Driver", id, slot.generation, &mut driver.output, self.events);
+                    driver.pidfd = None;
+                }
+                driver.hardware.take();
+            }
+            if slot.drivers.iter().all(|driver| driver.clients.is_empty()) {
+                slot.drivers.clear();
+            }
+        }
+        Ok(())
     }
 
     fn reap_exited(&mut self, diagnostics: bool) -> Result<bool> {
@@ -1097,6 +1154,7 @@ fn supervise<'a, 'd: 'a>(
         journal,
         transaction,
         driver_groups,
+        pending: std::collections::BTreeMap::new(),
         roots,
         receipt,
         guest_template,
@@ -1192,6 +1250,9 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
         #[cfg(not(feature = "scenario-isolated"))]
         let _ = &mut driver;
     }
+    if !session.pending.is_empty() {
+        return Err("shared driver bootstrap client missing".into());
+    }
     session.transaction.observe()?;
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -1231,6 +1292,7 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
             #[cfg(not(feature = "scenario-isolated"))]
             let scene_active = false;
             let slot = &mut session.slots[i];
+            let mut exited = None;
             for (driver, provider) in slot.drivers.iter_mut().zip(&launch.drivers) {
                 #[cfg(feature = "scenario-isolated")]
                 if let Some(lease) = &driver.lease { lease.check_guardian()?; }
@@ -1278,23 +1340,7 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
                     #[cfg(feature = "scenario-isolated")]
                     { slot.diagnostic = None; }
                     session.hierarchy.children[i].drain(Duration::from_secs(2))?;
-                    let deadline = Instant::now() + DRIVER_CLOSE_GRACE;
-                    for ((driver, provider), group) in slot.drivers.iter_mut().zip(&launch.drivers).zip(session.driver_groups[i].clone()) {
-                        let id = &provider.artifact.id;
-                        if status.success() {
-                            // The VM can return immediately after sending RELEASE.
-                            // Give the provider a bounded window to close and flush diagnostics.
-                            finish_driver(driver, id, slot.generation, events, deadline)?;
-                        }
-                        session.hierarchy.children[group].drain(Duration::from_secs(2))?;
-                        #[cfg(feature = "scenario-isolated")]
-                        if let Some(mut lease) = driver.lease.take() { lease.drained()?; }
-                        if let Some(provider) = &mut driver.child {
-                            let _ = provider.wait().map_err(|e| e.to_string())?;
-                            output(provider, "Driver", id, slot.generation, &mut driver.output, events);
-                        }
-                    }
-                    slot.drivers.clear();
+                    exited = Some(status.success());
                     if status.success() {
                         slot.state.operator_stop();
                     } else {
@@ -1334,7 +1380,10 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
             }
             // An adapter can finish its RELEASE just before the VM returns.
             // A VM that stays live after loss of its provider cannot keep running.
-            if slot.child.is_some() && slot.drivers.iter().filter_map(|d| d.ended)
+            if let Some(success) = exited {
+                session.release_drivers(&launch.process.id, success)?;
+            }
+            if session.slots[i].drivers.iter().filter(|d| !d.clients.is_empty()).filter_map(|d| d.ended)
                 .any(|end| end.elapsed() >= DRIVER_CLOSE_GRACE)
             {
                 return Err("driver exited while its VM remained active".into());

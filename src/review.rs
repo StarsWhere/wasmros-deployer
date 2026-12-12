@@ -286,7 +286,7 @@ pub fn show_deployment(plan: &Deployment, report: RiskReport) {
             Risk::Scored(if a.boot_start {6} else {0}, "cold start grants no retained actuator authority")));
         items.push((format!("VM {:?} authorized crash restart {}", a.id, a.crash_restart),
             Risk::Scored(if a.crash_restart {5} else {0}, "configured cold restart can repeat initialization after a fault")));
-        let routes = plan.drivers.iter().filter_map(|d| d.attachment.as_ref()).filter(|d| d.vm == a.id).collect::<Vec<_>>();
+        let routes = plan.drivers.iter().filter_map(|d| d.attachment.as_ref()).filter(|d| d.serves(&a.id)).collect::<Vec<_>>();
         if !routes.is_empty() {
             let reserved: u64 = routes.iter().map(|d| d.buffer_bytes().0).sum();
             println!("INFO VM {:?} driver registry: {} routes, {} reserved bytes, {} byte ceiling.", a.id, routes.len(), reserved, a.driver_budget_bytes);

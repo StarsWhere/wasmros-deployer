@@ -110,6 +110,9 @@ pub struct DriverArtifact {
 #[derive(Clone, Debug)]
 pub struct DriverAttachment {
     pub vm: String,
+    // Populated only from authenticated lock membership. The VM declared by
+    // the manifest remains a required client of this one provider.
+    readers: Vec<String>,
     pub alias: String,
     pub socket_contract: [u8; 32],
     pub aimdk: Option<&'static crate::agibot::Route>,
@@ -125,6 +128,15 @@ pub struct DriverAttachment {
     pub response_bytes: u32,
 }
 impl DriverAttachment {
+    pub fn clients(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.vm.as_str()).chain(self.readers.iter().map(String::as_str))
+    }
+    pub fn serves(&self, vm: &str) -> bool {
+        self.clients().any(|id| id == vm)
+    }
+    pub fn shared(&self) -> bool {
+        !self.readers.is_empty()
+    }
     pub fn grant(&self) -> String {
         self.aimdk.map_or_else(|| format!("driver/{}/buffer.read",self.alias),|route| route.grant(&self.alias))
     }
@@ -649,7 +661,7 @@ fn driver_attachment(node: Node) -> Result<DriverAttachment> {
         return Err("invalid platform peer selection".into());
     }
     Ok(DriverAttachment { aimdk, aimdk_frame_bytes, aimdk_peer_uid,
-        vm: vm.into(), alias: alias.into(), socket_contract, sandbox: path(attr(node, "sandbox")?)?,
+        vm: vm.into(), readers: Vec::new(), alias: alias.into(), socket_contract, sandbox: path(attr(node, "sandbox")?)?,
         identity, memory_bytes, pids, cpu_micros, request_millis, request_bytes, response_bytes,
     })
 }
@@ -1141,39 +1153,7 @@ pub fn deployment(s: &str) -> Result<Deployment> {
             return Err(format!("dds-link {:?} references unknown VM {:?}", link.id, link.vm));
         }
     }
-    let mut uids = processes.iter().filter_map(|p| p.identity.map(|(uid, _)| uid)).collect::<BTreeSet<_>>();
-    let mut gids = processes.iter().filter_map(|p| p.identity.map(|(_, gid)| gid)).collect::<BTreeSet<_>>();
-    let mut routes = BTreeSet::new();
-    let mut sandboxes = Vec::<(&str, &Path)>::new();
-    let mut reservations = BTreeMap::<&str, u64>::new();
-    for attachment in drivers.iter().filter_map(|driver| driver.attachment.as_ref()) {
-        let vm = processes.iter().find(|p| p.id == attachment.vm)
-            .ok_or("driver attachment requires an existing VM")?;
-        if attachment.aimdk.is_some_and(|r| !r.selected_in(vm)) {
-            return Err("platform attachment release differs from the VM selection".into());
-        }
-        if !uids.insert(attachment.identity.0) || !gids.insert(attachment.identity.1) {
-            return Err("each VM and driver requires distinct host identities".into());
-        }
-        if !routes.insert((&attachment.vm, &attachment.alias)) {
-            return Err("duplicate driver attachment alias in one VM".into());
-        }
-        if sandboxes.iter().any(|&(target, path)| target == vm.id &&
-            (path.starts_with(&attachment.sandbox) || attachment.sandbox.starts_with(path))) {
-            return Err("drivers attached to the same VM require disjoint sandboxes".into());
-        }
-        sandboxes.push((&vm.id, &attachment.sandbox));
-        let (vm_bytes, provider_bytes) = attachment.buffer_bytes();
-        let total = reservations.entry(&vm.id).or_default();
-        *total = total.checked_add(vm_bytes).ok_or("driver reservation overflow")?;
-        if *total > vm.driver_budget_bytes || provider_bytes > attachment.memory_bytes {
-            return Err("attachment message buffers exceed the aggregate VM or individual provider memory budget".into());
-        }
-    }
-    let mut hardware = BTreeSet::new();
-    if drivers.iter().any(|driver| !hardware.insert(&driver.hardware_id)) {
-        return Err("driver hardware owner conflict".into());
-    }
+    validate_attachments(&processes, &drivers)?;
     Ok(Deployment {
         id: name.into(),
         lockfile,
@@ -1182,6 +1162,67 @@ pub fn deployment(s: &str) -> Result<Deployment> {
         dds_links,
         supervisor,
     })
+}
+
+impl Deployment {
+    pub fn bind_driver_readers(&mut self, closure: &offline::Closure) -> Result<()> {
+        for driver in &mut self.drivers {
+            let Some(attachment) = &mut driver.attachment else { continue };
+            let clients = closure.clients.iter().filter(|c| c.driver == driver.id);
+            if clients.clone().next().is_some() && !clients.clone().any(|c| c.vm == attachment.vm) {
+                return Err("driver client not approved".into());
+            }
+            attachment.readers = clients.filter(|c| c.vm != attachment.vm).map(|c| c.vm.clone()).collect();
+        }
+        validate_attachments(&self.processes, &self.drivers)
+    }
+}
+
+fn validate_attachments(processes: &[Process], drivers: &[DriverArtifact]) -> Result<()> {
+    let mut uids = processes.iter().filter_map(|p| p.identity.map(|(uid, _)| uid)).collect::<BTreeSet<_>>();
+    let mut gids = processes.iter().filter_map(|p| p.identity.map(|(_, gid)| gid)).collect::<BTreeSet<_>>();
+    let mut routes = BTreeSet::new();
+    let mut sandboxes = Vec::<(&str, &Path)>::new();
+    let mut reservations = BTreeMap::<&str, u64>::new();
+    for attachment in drivers.iter().filter_map(|driver| driver.attachment.as_ref()) {
+        if !uids.insert(attachment.identity.0) || !gids.insert(attachment.identity.1) {
+            return Err("each VM and driver requires distinct host identities".into());
+        }
+        if attachment.shared() && attachment.aimdk.is_some() {
+            return Err("only read-only buffer attachments may be shared".into());
+        }
+        let (vm_bytes, provider_bytes) = attachment.buffer_bytes();
+        let provider_total = provider_bytes.checked_mul(attachment.clients().count() as u64)
+            .ok_or("driver reservation overflow")?;
+        for client in attachment.clients() {
+            let vm = processes.iter().find(|p| p.id == client)
+                .ok_or("driver attachment requires an existing VM")?;
+            if attachment.shared() && (vm.crash_restart || vm.boot_start) {
+                return Err("shared driver clients require a coordinated operator start".into());
+            }
+            if attachment.aimdk.is_some_and(|r| !r.selected_in(vm)) {
+                return Err("platform attachment release differs from the VM selection".into());
+            }
+            if !routes.insert((client, &attachment.alias)) {
+                return Err("duplicate driver attachment alias in one VM".into());
+            }
+            if sandboxes.iter().any(|&(target, path)| target == vm.id &&
+                (path.starts_with(&attachment.sandbox) || attachment.sandbox.starts_with(path))) {
+                return Err("drivers attached to the same VM require disjoint sandboxes".into());
+            }
+            sandboxes.push((&vm.id, &attachment.sandbox));
+            let total = reservations.entry(&vm.id).or_default();
+            *total = total.checked_add(vm_bytes).ok_or("driver reservation overflow")?;
+            if *total > vm.driver_budget_bytes || provider_total > attachment.memory_bytes {
+                return Err("attachment message buffers exceed the aggregate VM or individual provider memory budget".into());
+            }
+        }
+    }
+    let mut hardware = BTreeSet::new();
+    if drivers.iter().any(|driver| !hardware.insert(&driver.hardware_id)) {
+        return Err("driver hardware owner conflict".into());
+    }
+    Ok(())
 }
 pub fn recommendations(s: &str) -> Result<BTreeMap<String, bool>> {
     let d = document(s)?;

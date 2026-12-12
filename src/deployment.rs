@@ -371,6 +371,13 @@ impl Transaction {
         Ok(())
     }
 
+    pub fn bind_driver_readers(&self, plan: &mut Deployment) -> Result<()> {
+        if plan.id != self.record.target {
+            return Err(INVALID.into());
+        }
+        plan.bind_driver_readers(self.closure.as_ref().ok_or(INVALID)?)
+    }
+
     pub(crate) fn revalidate(&self) -> Result<()> {
         self.closure.as_ref().ok_or(INVALID)?.revalidate()
     }
@@ -427,11 +434,15 @@ impl Transaction {
         Ok(())
     }
 
-    pub(crate) fn check_driver(&self, driver: &str, vm: &str) -> Result<()> {
+    pub(crate) fn check_driver(&self, driver: &crate::manifest::DriverArtifact, vm: &str) -> Result<()> {
+        let attachment = driver.attachment.as_ref().ok_or("missing driver attachment")?;
+        if !attachment.serves(vm) {
+            return Err("driver client not approved".into());
+        }
         let clients = &self.closure.as_ref().ok_or(INVALID)?.clients;
-        if let Some(client) = clients.iter().find(|c| c.driver == driver && c.vm == vm) {
+        if let Some(client) = clients.iter().find(|c| c.driver == driver.id && c.vm == vm) {
             self.check_attach(vm, &client.contract_id, client.fencing_generation)?;
-        } else if clients.iter().any(|c| c.driver == driver) {
+        } else if attachment.shared() || clients.iter().any(|c| c.driver == driver.id) {
             return Err("driver client not approved".into());
         }
         Ok(())

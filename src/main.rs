@@ -398,7 +398,7 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
     let manifest_name = std::path::Path::new(manifest.file_name().ok_or("deployment file name missing")?);
     let mut documents = Bundle::new(&bundle);
     let graph = documents.expand(manifest_name, Kind::Deployment).map_err(bundle_error)?;
-    let plan = deployment(&graph.xml).map_err(bundle_error)?;
+    let mut plan = deployment(&graph.xml).map_err(bundle_error)?;
     let mut journal = options
         .get("--state-directory")
         .map(|p| state::Journal::open(p, root))
@@ -411,8 +411,10 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             }
             return Err(error);
         }
+        tx.bind_driver_readers(&mut plan)?;
     } else if plan.lockfile.is_some() {
-        offline::Closure::prepare(&mut documents, manifest_name, &plan)?;
+        let closure = offline::Closure::prepare(&mut documents, manifest_name, &plan)?;
+        plan.bind_driver_readers(&closure)?;
     }
     if simulation && (plan.processes.len() != 1 || plan.supervisor.is_some() || !plan.dds_links.is_empty() ||
         plan.drivers.iter().filter_map(|driver| driver.attachment.as_ref()).any(|attachment| attachment.aimdk.is_some()) ||
@@ -560,7 +562,12 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             let elf = options.get("--elf-verifier").ok_or("run requires --elf-verifier for native drivers")?;
             let driver_root = options.get("--driver-root").ok_or("run requires --driver-root for native drivers")?;
             let attachment = driver.attachment.as_ref().ok_or("run needs an explicit driver attachment")?;
-            let vm = attachment.vm.clone();
+            // The first client in launch order starts the single provider.
+            let vm = plan.processes.iter().find(|p| attachment.serves(&p.id))
+                .ok_or("driver has no launch client")?.id.clone();
+            if attachment.shared() {
+                println!("INFO Shared read-only driver {:?} approved clients {:?}", driver.id, attachment.clients().collect::<Vec<_>>());
+            }
             println!("INFO Driver {:?} for VM {:?}, alias {:?}, sandbox {:?}, UID/GID {:?}, memory {} bytes, tasks {}, CPU {} per 100000, request deadline budget {}ms, private network and read-only filesystem, operation {}.",
                      driver.id, vm, attachment.alias, attachment.sandbox, attachment.identity,
                      attachment.memory_bytes, attachment.pids, attachment.cpu_micros, attachment.request_millis, attachment.aimdk.map_or("buffer.read",|r|r.key));
@@ -587,6 +594,9 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
                 .ok_or("verify requires --elf-verifier for native drivers")?;
             let verdict = verification::verify_driver(elf, scratch, root, &bundle, policies, driver)
                 .map_err(|error| format!("ELF driver {:?}: {error}", driver.id))?;
+            if driver.attachment.as_ref().is_some_and(|a| a.shared()) && verdict != Signature::Verified {
+                return Err("shared read-only drivers require a verified signature".into());
+            }
             if let Some(trust) = &trust {
                 if verdict != Signature::Unsigned { return Err("driver trust applies only to a confirmed unsigned image".into()); }
                 trust.verify()?;
@@ -768,7 +778,7 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             #[cfg(feature = "scenario-isolated")]
             if executing || authorizing { manifest::validate_communication_scope(&rights, false)?; }
             for driver in &plan.drivers {
-                if let Some(a) = driver.attachment.as_ref().filter(|a| a.vm == vm.id) {
+                if let Some(a) = driver.attachment.as_ref().filter(|a| a.serves(&vm.id)) {
                     review::approve_payload(&driver.id, &vm.id, a.request_bytes, a.response_bytes, accept_threshold)?;
                 }
             }
@@ -781,9 +791,10 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
             blocked_previews.push(problem);
         }
         let drivers = native_launches.remove(&vm.id).unwrap_or_default();
-        for provider in &drivers {
-            let attachment = provider.artifact.attachment.as_ref().unwrap();
-            require_driver_authority(&vm.id, &attachment.alias, &attachment.grant(), &rights)?;
+        if executing || authorizing || scenario_preview {
+            for attachment in plan.drivers.iter().filter_map(|d| d.attachment.as_ref()).filter(|a| a.serves(&vm.id)) {
+                require_driver_authority(&vm.id, &attachment.alias, &attachment.grant(), &rights)?;
+            }
         }
         approved.insert(
             vm.id.clone(),
@@ -843,7 +854,7 @@ fn dispatch(receipt_out: &mut Option<receipt::Receipt>, transaction: &mut Option
         }
         // Plan the static routes even before the supervisor creates one-use channels.
         let routes = plan.drivers.iter().filter_map(|d| d.attachment.as_ref().map(|a| (d, a)))
-            .filter(|(_, a)| a.vm == vm.id && rights.get(&a.grant()) == Some(&true))
+            .filter(|(_, a)| a.serves(&vm.id) && rights.get(&a.grant()) == Some(&true))
             .collect::<Vec<_>>();
         use wros_deployer::agibot as platform;
         for (namespace, codec, version) in [
