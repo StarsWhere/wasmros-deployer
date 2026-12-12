@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from support.offline_lock import write_lock
 
 parser = argparse.ArgumentParser(description=__doc__)
 for option in ('fixture', 'authority', 'vm-source', 'deployer', 'vm', 'cosign', 'wasm-as'):
@@ -79,4 +80,5 @@ digest = hashlib.sha256(main.read_bytes()).hexdigest()
     f'<deployment id="app"><vm id="app" module-id="matrix.app" module="main.wasm" sha256="{digest}" '
     'policy="deployer.policy" vm-policy="vm.policy" recommendations="recommendations.xml" '
     'engine="interpreter" uid="10001" gid="10001" memory-bytes="536870912" pids="16"/></deployment>')
+write_lock(root / 'bundle/deployment.xml', ['main.wasm', 'recommendations.xml'])
 print(json.dumps({'main_sha256': digest, 'not_after': stamp(21600)}))

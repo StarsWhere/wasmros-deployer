@@ -114,6 +114,8 @@ The deployer hashes and seals the complete signed ELF before initial verificatio
 
 ## Run reviewed VM processes
 
+Before approval, pin the [offline lockfile](configuration-dependencies.md#offline-activation) in the entry XML. Keep the policy root and its private deployment state on persistent storage.
+
 For a Hub handoff, an operator can first run `authorize` with the exact same deployment, protected paths and options used for the intended start, adding `--receipt-policy-preview`. After the normal signature checks and permission review, it revalidates the reviewed files and prints `PLAN_POLICY_SHA256=<digest>`; it does not save an approval or start a process. Register that digest with the target. Changes to the reviewed files, paths, executables, decisions or exceptions require a fresh preview.
 
 An integrated trusted caller may supply `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`, followed by ordered `--receipt-module main:NAME=SHA256` and `--receipt-module library:NAME=SHA256` arguments to `run` or `authorize`. The descriptor must be a dedicated writable pipe or connected Unix stream. This integration accepts one VM, up to seven libraries and no native drivers. The deployer hashes each sealed image, compares the exact module order and the reviewed effective policy against the handoff, and sends bounded JSONL observations. `wros-deployer receipt-schema` outputs their authoritative JSON Schema. `awaiting_approval` is followed by the stated number of `permission_plan` proposals, including a prior decision when recorded; these are not approvals. A closed stream without a terminal observation requires reconciliation. A compatible interpreter VM may emit a private proof when its actual main module makes a WASI call; `running` requires that proof to match the sealed main digest. Older VMs, other backends, guests without an observed call and crash-restarting deployments may have no `running` observation. It does not assert health or business readiness. Durable `resume` can select a subset and does not issue these receipts.
@@ -122,6 +124,7 @@ The `run` command requires a root deployment supervisor and an independently pro
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <vm id="body" module="body.wasm" sha256="REPLACE_WITH_64_LOWERCASE_HEX"
       policy="body.policy" vm-policy="body-vm.policy"
       recommendations="body-permissions.xml"
@@ -206,7 +209,7 @@ For a separately bounded manager and whole-tree service shutdown, use [Independe
 
 Add `--state-directory /protected/state/cell` to an operator-reviewed `run` invocation. The existing directory must be outside the submitted bundle, owned by root, with mode 0700 and protected ancestors. Its regular files have mode 0600 and one hard link. One exclusive lock covers admission, supervision and cleanup. Never share, copy, edit or roll back a live state directory. Each deployment needs its own state directory and delegated workload subtree.
 
-After the complete review and signature checks, the deployer stores the selected import permissions and any exact-digest signature exceptions. Automatic invocations reuse that stored decision; they do not reread recommendations or silently accept newly recommended permissions. The binding covers the exact XML bytes, absolute manifest/state/cgroup/policy paths, runtime/verifier/deployer executable hashes and both policy files. Changing those inputs requires a separate operator-reviewed deployment after the previous deployment has safely stopped. This command does not implement live updates.
+After the complete review and signature checks, the deployer stores the selected import permissions and any exact-digest signature exceptions. Automatic invocations verify the locked recommendation files and reuse the stored decisions. The binding covers the exact XML bytes, absolute manifest/state/cgroup/policy paths, runtime/verifier/deployer executable hashes and both policy files. Changing those inputs requires a separate operator-reviewed deployment after the previous deployment has safely stopped. This command does not implement live updates.
 
 The ultimate service manager may invoke the following command using the same paths and executables:
 

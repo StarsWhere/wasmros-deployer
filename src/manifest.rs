@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 #[path = "manifest_bundle.rs"]
 pub mod bundle;
+#[path = "offline.rs"]
+pub mod offline;
 #[path = "wasm_libraries.rs"]
 pub mod libraries;
 
@@ -142,6 +144,7 @@ impl DriverAttachment {
 #[derive(Debug)]
 pub struct Deployment {
     pub id: String,
+    pub lockfile: Option<offline::Lockfile>,
     pub processes: Vec<Process>,
     pub drivers: Vec<DriverArtifact>,
     pub dds_links: Vec<crate::dds_link::DdsLink>,
@@ -526,7 +529,7 @@ pub fn reviewed_grants(rights: &BTreeMap<String, bool>) -> Result<BTreeMap<&str,
     aliases.retain(|_, grant| !grant.operations.is_empty());
     Ok(aliases)
 }
-fn id(s: &str) -> bool {
+pub(crate) fn id(s: &str) -> bool {
     s.len() <= 128
         && !s.is_empty()
         && !s.starts_with('-')
@@ -789,6 +792,7 @@ pub fn deployment(s: &str) -> Result<Deployment> {
         return Err("invalid deployment ID".into());
     }
     let mut processes = Vec::new();
+    let mut lockfile = None;
     let mut drivers = Vec::new();
     let mut dds_links = Vec::new();
     let mut dds_endpoints = BTreeSet::new();
@@ -801,6 +805,12 @@ pub fn deployment(s: &str) -> Result<Deployment> {
                 .any(|a| crate::dds_link::is_forbidden_legacy_attr(a.name()))
         {
             return Err(crate::dds_link::LEGACY_ROS_BYPASS_REFUSED.into());
+        }
+        if node.tag_name().name() == "lockfile" {
+            if lockfile.replace(offline::Lockfile::parse(node)?).is_some() {
+                return Err("duplicate deployment lockfile".into());
+            }
+            continue;
         }
         if node.tag_name().name() == "dds-link" {
             if dds_links.len() >= 128 {
@@ -1166,6 +1176,7 @@ pub fn deployment(s: &str) -> Result<Deployment> {
     }
     Ok(Deployment {
         id: name.into(),
+        lockfile,
         processes,
         drivers,
         dds_links,

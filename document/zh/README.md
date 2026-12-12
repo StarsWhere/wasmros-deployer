@@ -101,6 +101,8 @@ driver_sha256=驱动文件SHA256
 
 ## 运行已审核的 VM
 
+审核前，在入口 XML 中声明[离线锁文件](configuration-dependencies.md#离线激活)。策略根目录及其私有部署状态需要持久存储。
+
 对接 Hub 时，运维可先用计划启动时完全相同的部署文件、受保护路径及参数执行 `authorize`，并加上 `--receipt-policy-preview`。完成正常签名校验和权限审核后，部署器复核文件并输出 `PLAN_POLICY_SHA256=<摘要>`，不会保存批准或启动进程。将此摘要登记到目标；审核文件、路径、可执行文件、权限决定或例外变化后需重新预览。
 
 受信本地调用方可在 `run` 或 `authorize` 时传入 `--receipt-fd FD --receipt-operation UUID --receipt-bundle-digest SHA256 --receipt-policy-digest SHA256`，以及按顺序排列的 `--receipt-module main:名称=SHA256` 和 `--receipt-module library:名称=SHA256`。描述符必须是专用的可写管道或已连接的 Unix 流。此对接仅支持一个 VM、至多七个库且不包含原生驱动。部署器重新计算密封镜像摘要，核对模块顺序与本地生效策略，再发送有界 JSONL 观测；`wros-deployer receipt-schema` 输出权威 JSON Schema。`awaiting_approval` 后紧跟指定数量的 `permission_plan` 建议项，记录存在时也会给出旧决定；建议不代表批准。流在终止观测前关闭时必须对账。兼容的解释器 VM 在主模块实际调用 WASI 时可通过私有通道提供证明，摘要与密封主模块一致时才发送 `running`。旧 VM、其他执行后端、没有观测到调用的客体或启用崩溃重启的部署可能没有 `running` 观测；此状态不表示健康或业务就绪。持久 `resume` 可以只启动其中一部分，不产生此类回执。
@@ -109,6 +111,7 @@ driver_sha256=驱动文件SHA256
 
 ```xml
 <deployment id="cell">
+  <lockfile file="release.lock" size="LOCK_BYTES" sha256="LOCK_SHA256" security-generation="4"/>
   <vm id="body" module="body.wasm" sha256="替换为64个小写十六进制字符"
       policy="body.policy" vm-policy="body-vm.policy"
       recommendations="body-permissions.xml"
@@ -189,7 +192,7 @@ SIGINT、SIGTERM 或 SIGHUP 会停止恢复，通过 pidfd 请求退出，最多
 
 在经过人工审核的 `run` 命令中加入 `--state-directory /protected/state/cell`。目录须已存在，位于提交包之外，属于 root，权限为 0700，祖先路径受保护；记录文件必须为 0600 的普通文件且只有一个硬链接。独占锁覆盖准入、执行和清理全过程。每个部署使用独立状态目录和工作负载子树；运行期间禁止复制、编辑或回滚记录。
 
-全部审核和验签通过后，部署器保存实际选定的接口权限和逐摘要签名例外。后续自动启动复用这份批准，不重新应用推荐文件。绑定内容包括 XML 原始字节、清单／状态／cgroup／策略的绝对路径、部署器／VM／验签器的二进制摘要和两份策略文件。更改这些内容后，必须先安全停止原部署，再重新人工审核新部署；这不是热更新接口。
+全部审核和验签通过后，部署器保存实际选定的接口权限和逐摘要签名例外。后续自动启动会验证锁定的推荐文件并复用已批准的决定。绑定内容包括 XML 原始字节、清单／状态／cgroup／策略的绝对路径、部署器／VM／验签器的二进制摘要和两份策略文件。更改这些内容后，必须先安全停止原部署，再重新人工审核新部署；这不是热更新接口。
 
 最终服务管理器可以使用相同路径和程序调用：
 

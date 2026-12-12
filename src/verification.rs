@@ -504,6 +504,10 @@ fn check_signature(verifier: &Path, snapshot: &Path, trust: &Path, bundle: &Path
 /// Detached paths come only from the operator's protected native policy. The
 /// verifier and VM independently check the policy's exact attachment hashes.
 pub(crate) fn detached_policy_paths(trust: &Path, expected_id: Option<&str>) -> Result<Vec<PathBuf>> {
+    Ok(detached_policy_bindings(trust, expected_id)?.into_iter().map(|(path, _)| path).collect())
+}
+
+pub(crate) fn detached_policy_bindings(trust: &Path, expected_id: Option<&str>) -> Result<Vec<(PathBuf, String)>> {
     let text = crate::manifest::xml_contents(crate::manifest::open_regular(trust, crate::manifest::MAX_XML)?)?;
     let mut result = Vec::new();
     for line in text.lines().filter_map(|line| line.strip_prefix("module_detached=")) {
@@ -518,8 +522,8 @@ pub(crate) fn detached_policy_paths(trust: &Path, expected_id: Option<&str>) -> 
         let path = Path::new(fields[2]);
         if !path.is_absolute() { return Err("detached attachment path must be absolute".into()); }
         let path = protected_path(path, false)?;
-        if result.contains(&path) { return Err("duplicate detached attachment path".into()); }
-        result.push(path);
+        if result.iter().any(|(prior, _)| prior == &path) { return Err("duplicate detached attachment path".into()); }
+        result.push((path, fields[1].into()));
     }
     Ok(result)
 }

@@ -177,6 +177,7 @@ struct Session<'a> {
     slots: Vec<Running>,
     events: &'a Events,
     journal: Option<&'a mut crate::state::Journal>,
+    transaction: &'a mut crate::state::deployment::Transaction,
     driver_groups: Vec<std::ops::Range<usize>>,
     roots: Vec<std::sync::Arc<crate::workload_fs::Root>>,
     receipt: Option<&'a mut crate::receipt::Receipt>,
@@ -625,6 +626,9 @@ impl Session<'_> {
     fn start(&mut self, index: usize, runtime: &File) -> Result<()> {
         self.check_start()?;
         let slot = &mut self.slots[index];
+        if slot.started {
+            self.transaction.revalidate()?;
+        }
         let generation = if !slot.started {
             slot.state.operator_start()
         } else {
@@ -666,6 +670,7 @@ impl Session<'_> {
             group.drain(STOP_SETTLE)?;
             #[cfg(feature = "scenario-isolated")]
             let lease = if self.simulation { Some(crate::scenario_driver_leases::Lease::acquire(&driver.artifact.hardware_id, group.events_file()?)?) } else { None };
+            self.transaction.check_driver(&driver.artifact.id, &launch.process.id)?;
             let ((provider, provider_pidfd), bootstrap) = crate::driver::start(driver, group.enrollment()?)?;
             let provider_id = provider.id();
             // Take ownership before any subsequent provider, VM or bootstrap can fail.
@@ -718,6 +723,7 @@ impl Session<'_> {
         { self.slots[index].diagnostic = diagnostic; self.slots[index].crash_seen = false; }
         for (driver, bootstrap) in launch.drivers.iter().zip(bootstraps) {
             self.check_start()?;
+            self.transaction.check_driver(&driver.artifact.id, &launch.process.id)?;
             bootstrap.deliver(self.slots[index].child.as_ref().unwrap(), launch.process.identity.unwrap(), self.simulation)?;
             self.events.send(format!("INFO Driver {:?} bootstrap delivered for authenticated TLS", driver.artifact.id));
         }
@@ -891,20 +897,6 @@ fn observe_diagnostic(observer: &mut Option<crate::scenario_crash::Observer>, se
     Ok(())
 }
 
-pub fn run(runtime: &Path, cgroup: &Path, deployment: &str, launches: &[Launch]) -> Result<()> {
-    run_with_state(runtime, cgroup, deployment, launches, None)
-}
-pub fn run_with_state(
-    runtime: &Path,
-    cgroup: &Path,
-    deployment: &str,
-    launches: &[Launch],
-    journal: Option<&mut crate::state::Journal>,
-) -> Result<()> {
-    let identities = reserve(cgroup, deployment, launches)?;
-    run_reserved(runtime, cgroup, deployment, launches, journal, &identities)
-}
-
 fn identities(launches: &[Launch]) -> Result<Vec<(u32, u32)>> {
     let mut ids = Vec::with_capacity(launches.len() * 2);
     for launch in launches {
@@ -939,17 +931,6 @@ pub fn reserve_simulation_dds(cgroup: &Path, deployment: &str, launches: &[Launc
 /// The CLI acquires identities before reclaiming old groups or consuming a
 /// durable start authorization. Retain that same proof through final shutdown;
 /// reacquiring here would either race recovery or conflict with our own locks.
-pub fn run_reserved(
-    runtime: &Path,
-    cgroup: &Path,
-    deployment: &str,
-    launches: &[Launch],
-    mut journal: Option<&mut crate::state::Journal>,
-    identities: &crate::ownership::Reservations,
-) -> Result<()> {
-    run_reserved_observing(runtime, cgroup, deployment, launches, journal.take(), identities, None)
-}
-
 pub fn run_reserved_observing(
     runtime: &Path,
     cgroup: &Path,
@@ -958,8 +939,9 @@ pub fn run_reserved_observing(
     journal: Option<&mut crate::state::Journal>,
     identities: &crate::ownership::Reservations,
     receipt: Option<&mut crate::receipt::Receipt>,
+    transaction: &mut crate::state::deployment::Transaction,
 ) -> Result<()> {
-    run_reserved_observing_inner(runtime, cgroup, deployment, launches, journal, identities, receipt, None, None, None, None, None, None)
+    run_reserved_observing_inner(runtime, cgroup, deployment, launches, journal, identities, transaction, receipt, None, None, None, None, None, None)
 }
 
 /// The isolated simulation adapter observes the native supervisor's real child start.
@@ -967,22 +949,25 @@ pub fn run_reserved_observing(
 pub fn run_reserved_simulation(
     runtime: &Path, cgroup: &Path, deployment: &str, launches: &[Launch],
     journal: Option<&mut crate::state::Journal>, identities: &crate::ownership::Reservations,
+    transaction: &mut crate::state::deployment::Transaction,
     receipt: Option<&mut crate::receipt::Receipt>, started: &mut dyn FnMut(u32) -> Result<()>,
     driver: &mut dyn FnMut(&SimulationDriverObservation) -> Result<()>, running: &mut dyn FnMut() -> Result<()>,
     crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
     drained: &mut dyn FnMut(&str) -> Result<()>, dds: Option<SimulationDdsHooks<'_>>,
 ) -> Result<()> {
-    run_reserved_observing_inner(runtime, cgroup, deployment, launches, journal, identities, receipt, Some(started), Some(driver), Some(running), crash, Some(drained), dds)
+    run_reserved_observing_inner(runtime, cgroup, deployment, launches, journal, identities, transaction, receipt, Some(started), Some(driver), Some(running), crash, Some(drained), dds)
 }
 
 fn run_reserved_observing_inner(
     runtime: &Path, cgroup: &Path, deployment: &str, launches: &[Launch],
     mut journal: Option<&mut crate::state::Journal>, identities: &crate::ownership::Reservations,
+    transaction: &mut crate::state::deployment::Transaction,
     mut receipt: Option<&mut crate::receipt::Receipt>, started: Option<&mut dyn FnMut(u32) -> Result<()>>,
     driver: Option<&mut dyn FnMut(&SimulationDriverObservation) -> Result<()>>, running: Option<&mut dyn FnMut() -> Result<()>>,
     crash: Option<&mut dyn FnMut(u32, &str) -> Result<()>>,
     drained: Option<&mut dyn FnMut(&str) -> Result<()>>, dds: Option<SimulationDdsHooks<'_>>,
 ) -> Result<()> {
+    transaction.check_activation(deployment)?;
     #[cfg(not(feature = "scenario-isolated"))]
     let required = self::identities(launches)?;
     #[cfg(feature = "scenario-isolated")]
@@ -1004,6 +989,7 @@ fn run_reserved_observing_inner(
         launches,
         &events,
         journal.as_deref_mut(),
+        transaction,
         receipt.as_deref_mut(),
         started,
         driver,
@@ -1028,6 +1014,7 @@ fn supervise<'a, 'd: 'a>(
     launches: &'a [Launch],
     events: &'a Events,
     journal: Option<&'a mut crate::state::Journal>,
+    transaction: &'a mut crate::state::deployment::Transaction,
     receipt: Option<&'a mut crate::receipt::Receipt>,
     started: Option<&mut dyn FnMut(u32) -> Result<()>>,
     driver: Option<&mut dyn FnMut(&SimulationDriverObservation) -> Result<()>>,
@@ -1108,6 +1095,7 @@ fn supervise<'a, 'd: 'a>(
         slots,
         events,
         journal,
+        transaction,
         driver_groups,
         roots,
         receipt,
@@ -1204,6 +1192,7 @@ fn monitor(session: &mut Session<'_>, launches: &[Launch], runtime: &File, event
         #[cfg(not(feature = "scenario-isolated"))]
         let _ = &mut driver;
     }
+    session.transaction.observe()?;
     loop {
         if STOP.load(Ordering::SeqCst) {
             if let Some(journal) = &mut session.journal {
