@@ -28,10 +28,15 @@ with tempfile.TemporaryDirectory(dir=temporary_root, prefix='receipt-observation
     (root / 'bundle/recommendations.xml').write_text('<recommendations><interface name="type.describe" expose="deny"/></recommendations>')
     (root / 'policies/main.policy').write_text('state_dir=/state-primary\n')
     (root / 'policies/vm.policy').write_text('state_dir=/state-secondary\n')
-    for tool in ('cosign', 'runtime'):
-        path = root / 'tools' / tool
-        path.write_text('#!/bin/sh\nexit 0\n')
-        path.chmod(0o700)
+    verifier = root / 'tools/cosign'
+    verifier.write_text('#!/bin/sh\nexit 0\n')
+    verifier.chmod(0o700)
+    # The supervisor probes --version as an unprivileged user via a retained fd.
+    runtime = root / 'tools/runtime'
+    runtime.write_text('#!/bin/sh\n'
+                       '[ "$*" = "--log-color disable --version" ] || exit 1\n'
+                       'echo "* ROSv2 robot-scene host (independent; runtime authority defaults to zero)"\n')
+    runtime.chmod(0o755)
 
     def attempt(expected, answer, policy='c' * 64):
         master, slave = pty.openpty()
